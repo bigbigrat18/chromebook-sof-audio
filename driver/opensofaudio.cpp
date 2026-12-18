@@ -3,8 +3,9 @@
 // OpenSOF Audio: free, open-source Windows driver for the Intel audio DSP
 // on Chromebooks, using Sound Open Firmware.
 //
-// Milestone 1: bind to the DSP child of sklhdaudbus, boot SOF firmware and
-// report what happened in the registry (Device Parameters). No audio
+// Milestone 2: bind to the DSP child of sklhdaudbus, boot SOF firmware,
+// load the board's topology and build the speaker pipeline (PCM 0) in the
+// DSP, reporting every step in the registry (Device Parameters). No audio
 // endpoints yet.
 
 #include <ntddk.h>
@@ -15,10 +16,14 @@
 #include "adsp_bus.h"
 #include "sof_dsp.h"
 #include "sof_hw_cavs15.h"
+#include "sof_pipe.h"
 
 #define OSOF_POOL_TAG 'FOSO'
 #define OSOF_FW_DIR L"\\SystemRoot\\System32\\drivers\\opensof\\"
 #define OSOF_LOG_SIZE 8192
+#define OSOF_TPLG_NAME L"sof-glk-da7219.tplg"
+#define OSOF_SPEAKER_PCM 0
+#define OSOF_NOT_RUN 1
 
 typedef struct _OSOF_CONTEXT {
     PDEVICE_OBJECT Pdo;
@@ -38,6 +43,14 @@ typedef struct _OSOF_CONTEXT {
 
     struct sof_dsp Dsp;
     LONG IpcPing;  // result of the post-boot IPC round trip (1 = not run)
+
+    // topology (Tplg points into TplgFile, keep both)
+    PVOID TplgFile;
+    ULONG TplgFileSize;
+    struct sof_tplg *Tplg;
+    LONG TplgStatus;          // 1 = not run
+    struct sof_pipe SpkPipe;
+    LONG SpkPipeStatus;       // 1 = not run
 
     // boot log, NUL separated lines (REG_MULTI_SZ is built from it)
     char Log[OSOF_LOG_SIZE];
@@ -116,6 +129,24 @@ static void WriteDiagnostics(POSOF_CONTEXT ctx, NTSTATUS bootStatus)
     RegSetDword(key, L"OpenSofRomError", dsp->last_rom_error);
     RegSetDword(key, L"OpenSofBootAttempts", dsp->boot_attempts);
     RegSetDword(key, L"OpenSofIpcPing", (ULONG)ctx->IpcPing);
+    RegSetDword(key, L"OpenSofTplgStatus", (ULONG)ctx->TplgStatus);
+    RegSetDword(key, L"OpenSofSpeakerPipe", (ULONG)ctx->SpkPipeStatus);
+    RegSetDword(key, L"OpenSofSpeakerPipeMsgs", ctx->SpkPipe.msgs_sent);
+    if (ctx->Tplg && ctx->TplgStatus == SOF_OK) {
+        RtlStringCbPrintfA(tmp, sizeof(tmp), "%u widgets, %u routes, %u pcms, %u links",
+                           ctx->Tplg->num_widgets, ctx->Tplg->num_routes, ctx->Tplg->num_pcms,
+                           ctx->Tplg->num_links);
+        RegSetString(key, L"OpenSofTplg", tmp);
+    } else {
+        RegSetString(key, L"OpenSofTplg", "");
+    }
+    if (ctx->SpkPipeStatus != SOF_OK && ctx->SpkPipeStatus != OSOF_NOT_RUN) {
+        RtlStringCbPrintfA(tmp, sizeof(tmp), "cmd %08x at %s", ctx->SpkPipe.failed_cmd,
+                           ctx->SpkPipe.failed_name);
+        RegSetString(key, L"OpenSofSpeakerPipeFailed", tmp);
+    } else {
+        RegSetString(key, L"OpenSofSpeakerPipeFailed", "");
+    }
     if (dsp->booted) {
         const struct sof_ipc_fw_version *v = &dsp->fw_ready.version;
         char tag[7];
@@ -390,6 +421,95 @@ static void SetGprocen(POSOF_CONTEXT ctx, BOOLEAN enable)
     ctx->GprocEnabled = enable;
 }
 
+// ---------------------------------------------------------------------------
+// Topology + speaker pipeline
+// ---------------------------------------------------------------------------
+
+static const char *IpcName(uint32_t cmd)
+{
+    switch (cmd) {
+    case SOF_IPC_GLB_TPLG_MSG | SOF_IPC_TPLG_PIPE_NEW: return "PIPE_NEW";
+    case SOF_IPC_GLB_TPLG_MSG | SOF_IPC_TPLG_PIPE_COMPLETE: return "PIPE_COMPLETE";
+    case SOF_IPC_GLB_TPLG_MSG | SOF_IPC_TPLG_PIPE_FREE: return "PIPE_FREE";
+    case SOF_IPC_GLB_TPLG_MSG | SOF_IPC_TPLG_COMP_NEW: return "COMP_NEW";
+    case SOF_IPC_GLB_TPLG_MSG | SOF_IPC_TPLG_COMP_FREE: return "COMP_FREE";
+    case SOF_IPC_GLB_TPLG_MSG | SOF_IPC_TPLG_COMP_CONNECT: return "COMP_CONNECT";
+    case SOF_IPC_GLB_TPLG_MSG | SOF_IPC_TPLG_BUFFER_NEW: return "BUFFER_NEW";
+    case SOF_IPC_GLB_TPLG_MSG | SOF_IPC_TPLG_BUFFER_FREE: return "BUFFER_FREE";
+    case SOF_IPC_GLB_DAI_MSG | SOF_IPC_DAI_CONFIG: return "DAI_CONFIG";
+    default: return "?";
+    }
+}
+
+// sof_pipe send hook: one IPC, logged with what it was and what came back
+static int PipeSend(void *c, const void *msg, uint32_t size)
+{
+    POSOF_CONTEXT ctx = (POSOF_CONTEXT)c;
+    struct sof_ipc_cmd_hdr h;
+    RtlCopyMemory(&h, msg, sizeof(h));
+    uint32_t id = 0;
+    if (size >= 12)
+        RtlCopyMemory(&id, (const UCHAR *)msg + 8, sizeof(id));
+    int ret = sof_ipc3_tx(&ctx->Dsp, msg, size, NULL, 0, 100000);
+    Logf(ctx, "  %s (%08x) size %u id %u -> %d", IpcName(h.cmd), h.cmd, size, id, ret);
+    return ret;
+}
+
+static void SetUpSpeakerPipeline(POSOF_CONTEXT ctx)
+{
+    if (ctx->IpcPing != 0) {
+        Logf(ctx, "skipping topology: IPC ping failed");
+        return;
+    }
+
+    NTSTATUS status = LoadFile(ctx, OSOF_TPLG_NAME, &ctx->TplgFile, &ctx->TplgFileSize);
+    if (!NT_SUCCESS(status)) {
+        ctx->TplgStatus = SOF_ERR_NODEV;
+        return;
+    }
+    ctx->Tplg = (struct sof_tplg *)ExAllocatePool2(POOL_FLAG_PAGED, sizeof(struct sof_tplg), OSOF_POOL_TAG);
+    if (!ctx->Tplg) {
+        ctx->TplgStatus = SOF_ERR_NOMEM;
+        return;
+    }
+    ctx->TplgStatus = sof_tplg_parse(ctx->Tplg, ctx->TplgFile, ctx->TplgFileSize);
+    if (ctx->TplgStatus != SOF_OK) {
+        Logf(ctx, "topology parse failed: %d", ctx->TplgStatus);
+        return;
+    }
+    Logf(ctx, "topology: %u widgets, %u routes, %u pcms, %u links", ctx->Tplg->num_widgets,
+         ctx->Tplg->num_routes, ctx->Tplg->num_pcms, ctx->Tplg->num_links);
+
+    const struct sof_tplg_pcm *pcm = sof_tplg_find_pcm(ctx->Tplg, OSOF_SPEAKER_PCM);
+    Logf(ctx, "speaker pipeline: pcm %u '%s'", OSOF_SPEAKER_PCM, pcm ? pcm->pcm_name : "(missing)");
+    ctx->SpkPipeStatus = sof_pipe_setup_pcm(&ctx->SpkPipe, ctx->Tplg, OSOF_SPEAKER_PCM,
+                                            SOF_IPC_STREAM_PLAYBACK, CAVS_CORES_NUM, PipeSend, ctx);
+    if (ctx->SpkPipeStatus == SOF_OK) {
+        const struct sof_ipc_dai_ssp_params *ssp = &ctx->SpkPipe.dai_config.ssp;
+        Logf(ctx, "speaker pipeline %u ready: host comp %u, DAI SSP%u fmt %04x, %u Hz, %u x %u bit, bclk %u",
+             ctx->SpkPipe.pipeline_id, ctx->SpkPipe.host_comp_id, ctx->SpkPipe.dai_index,
+             ctx->SpkPipe.dai_config.format, ssp->fsync_rate, ssp->tdm_slots, ssp->tdm_slot_width,
+             ssp->bclk_rate);
+    } else {
+        Logf(ctx, "speaker pipeline failed: %d (cmd %08x at %s)", ctx->SpkPipeStatus,
+             ctx->SpkPipe.failed_cmd, ctx->SpkPipe.failed_name);
+    }
+}
+
+static void FreeTopology(POSOF_CONTEXT ctx)
+{
+    if (ctx->SpkPipe.pipeline_created && ctx->Dsp.booted)
+        sof_pipe_free(&ctx->SpkPipe, PipeSend, ctx);
+    if (ctx->Tplg) {
+        ExFreePoolWithTag(ctx->Tplg, OSOF_POOL_TAG);
+        ctx->Tplg = NULL;
+    }
+    if (ctx->TplgFile) {
+        ExFreePoolWithTag(ctx->TplgFile, OSOF_POOL_TAG);
+        ctx->TplgFile = NULL;
+    }
+}
+
 static NTSTATUS BootDsp(POSOF_CONTEXT ctx)
 {
     NTSTATUS status = QueryBusInterface(ctx);
@@ -481,11 +601,14 @@ static NTSTATUS BootDsp(POSOF_CONTEXT ctx)
     RtlZeroMemory(&reply, sizeof(reply));
     ctx->IpcPing = sof_ipc3_tx(&ctx->Dsp, &ping, sizeof(ping), &reply, sizeof(reply), 100000);
     Logf(ctx, "IPC ping: result %d, reply cmd %08x size %u", ctx->IpcPing, reply.hdr.cmd, reply.hdr.size);
+
+    SetUpSpeakerPipeline(ctx);
     return STATUS_SUCCESS;
 }
 
 static void StopDsp(POSOF_CONTEXT ctx)
 {
+    FreeTopology(ctx);
     if (!ctx->HaveBus)
         return;
     if (ctx->Dsp.hal.read32)
@@ -510,8 +633,11 @@ static NTSTATUS StartDevice(PDEVICE_OBJECT DeviceObject, PIRP Irp, PRESOURCELIST
 
     POSOF_CONTEXT ctx = GetContext(DeviceObject);
     ctx->LogLen = 0;
-    ctx->IpcPing = 1;
-    Logf(ctx, "OpenSOF Audio starting (milestone 1b)");
+    ctx->IpcPing = OSOF_NOT_RUN;
+    ctx->TplgStatus = OSOF_NOT_RUN;
+    ctx->SpkPipeStatus = OSOF_NOT_RUN;
+    RtlZeroMemory(&ctx->SpkPipe, sizeof(ctx->SpkPipe));
+    Logf(ctx, "OpenSOF Audio starting (milestone 2: topology + speaker pipeline)");
 
     NTSTATUS bootStatus = BootDsp(ctx);
     WriteDiagnostics(ctx, bootStatus);

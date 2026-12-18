@@ -115,3 +115,21 @@ interface, so the codec isn't involved.
   host->dsp `0xa0000` (+0x2000), stream `0xc1000`. IPC ping (PM_CTX_SIZE) OK.
   Also seen: ACPI NHLT present (3684 bytes); before boot, ADSPCS = `0x303` and
   PPCTL = `0x40000000`.
+
+## Speaker pipeline (from `sof-glk-da7219.tplg`)
+
+PCM 0 "Speakers" is pipeline 1, scheduled by the SSP1 DAI every 1 ms:
+
+```
+PCM0P (host, s16le) -> BUF1.0 (768 B) -> PGA1.0 (volume, s32le) -> BUF1.1 -> SSP1.OUT (s16le)
+```
+
+`PGA1.0` carries "1 Master Playback Volume": 33 steps, -64 dB .. 0 dB in 2 dB
+steps, step 0 = mute. SSP1 link (`SSP1-Codec`): I2S, 48 kHz, 2 x 16-bit slots,
+BCLK 1.536 MHz, MCLK 19.2 MHz (mclk_id 1), the DSP drives both clocks (the
+MAX98357A is a consumer), so DAI_CONFIG format is `0x4001`.
+
+The driver sends 12 IPCs for it: PIPE_NEW, COMP_NEW x3 (host, volume, DAI),
+BUFFER_NEW x2, DAI_CONFIG, COMP_CONNECT x4, PIPE_COMPLETE. Each one is logged
+in `OpenSofBootLog` with the firmware's answer.
+

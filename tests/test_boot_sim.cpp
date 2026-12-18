@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "../src/sof/sof_dsp.h"
+#include "../src/sof/sof_pipe.h"
 #include "../src/sof/sof_hw_cavs15.h"
 
 static int g_failures = 0;
@@ -35,6 +36,8 @@ struct SimDsp {
     std::vector<uint8_t> cl_payload;
     uint32_t cl_tag = 3;
     int ipc_tx_count = 0;
+    std::vector<std::vector<uint8_t>> tx_msgs; // every host -> FW message
+    int fail_tx_at = -1;                       // reply with an error to this message
     bool fail_rom = false;       // ROM never acknowledges
     bool bad_abi = false;        // FW reports an incompatible ABI
     bool mailbox_windows = true; // FW repeats its windows after FW_READY (older FW)
@@ -98,12 +101,16 @@ struct SimDsp {
                 w(off, v);
             } else if (rom_done && (v & CAVS_HIPCI_BUSY)) {
                 // host -> FW message: reply with success in the same box
-                ipc_tx_count++;
+                uint32_t hostbox = CAVS_SRAM_WINDOW_OFFSET(1);
+                uint32_t msz = r(hostbox);
+                if (msz > 0x2000)
+                    msz = 0x2000;
+                tx_msgs.emplace_back(&bar[hostbox], &bar[hostbox] + msz);
                 sof_ipc_reply rep{};
                 rep.hdr.size = sizeof(rep);
                 rep.hdr.cmd = SOF_IPC_GLB_REPLY;
-                rep.error = 0;
-                uint32_t hostbox = CAVS_SRAM_WINDOW_OFFSET(1);
+                rep.error = ipc_tx_count == fail_tx_at ? -22 : 0;
+                ipc_tx_count++;
                 std::memcpy(&bar[hostbox], &rep, sizeof(rep));
                 w(CAVS_REG_HIPCIE, r(CAVS_REG_HIPCIE) | CAVS_HIPCIE_DONE);
                 w(off, 0);
@@ -333,6 +340,73 @@ static void test_format() {
     CHECK(std::strcmp(buf, "truncat") == 0);
 }
 
+static std::vector<uint8_t> read_file(const char *path) {
+    std::vector<uint8_t> d;
+    FILE *f = std::fopen(path, "rb");
+    if (!f)
+        return d;
+    std::fseek(f, 0, SEEK_END);
+    long n = std::ftell(f);
+    std::fseek(f, 0, SEEK_SET);
+    d.resize((size_t)n);
+    if (std::fread(d.data(), 1, d.size(), f) != d.size())
+        d.clear();
+    std::fclose(f);
+    return d;
+}
+
+static int dsp_send(void *ctx, const void *msg, uint32_t size) {
+    return sof_ipc3_tx(static_cast<sof_dsp *>(ctx), msg, size, nullptr, 0, 10000);
+}
+
+// Boot the sim with the real firmware, then build the speaker pipeline from
+// the real topology over the real IPC path.
+static void test_speaker_pipeline_e2e(const char *fw_path, const char *tplg_path) {
+    auto fw = read_file(fw_path);
+    auto tp = read_file(tplg_path);
+    CHECK(!fw.empty() && !tp.empty());
+    if (fw.empty() || tp.empty())
+        return;
+    SimDsp sim;
+    sim.mailbox_windows = false;
+    sof_hal hal = make_hal(&sim);
+    sof_dsp dsp;
+    sof_dsp_init(&dsp, &hal);
+    CHECK(sof_dsp_boot(&dsp, fw.data(), (uint32_t)fw.size()) == 0);
+
+    auto *t = new sof_tplg;
+    CHECK(sof_tplg_parse(t, tp.data(), (uint32_t)tp.size()) == 0);
+    sof_pipe pipe;
+    sim.tx_msgs.clear();
+    CHECK(sof_pipe_setup_pcm(&pipe, t, 0, SOF_IPC_STREAM_PLAYBACK, 2, dsp_send, &dsp) == 0);
+    CHECK(pipe.complete == 1);
+    CHECK(sim.tx_msgs.size() == 12);
+    if (sim.tx_msgs.size() == 12) {
+        auto cmd = [&](size_t i) { uint32_t c; std::memcpy(&c, sim.tx_msgs[i].data() + 4, 4); return c; };
+        CHECK(cmd(0) == (SOF_IPC_GLB_TPLG_MSG | SOF_IPC_TPLG_PIPE_NEW));
+        CHECK(cmd(1) == (SOF_IPC_GLB_TPLG_MSG | SOF_IPC_TPLG_COMP_NEW));   // PCM0P
+        CHECK(sim.tx_msgs[1].size() == sizeof(sof_ipc_comp_host) + 16);    // + UUID
+        CHECK(cmd(5) == (SOF_IPC_GLB_TPLG_MSG | SOF_IPC_TPLG_COMP_NEW));   // SSP1.OUT
+        CHECK(cmd(6) == (SOF_IPC_GLB_DAI_MSG | SOF_IPC_DAI_CONFIG));
+        CHECK(sim.tx_msgs[6].size() == SOF_IPC_DAI_CONFIG_SIZE);
+        CHECK(cmd(11) == (SOF_IPC_GLB_TPLG_MSG | SOF_IPC_TPLG_PIPE_COMPLETE));
+    }
+
+    // tear down: 5 frees + pipe free
+    sim.tx_msgs.clear();
+    CHECK(sof_pipe_free(&pipe, dsp_send, &dsp) == 0);
+    CHECK(sim.tx_msgs.size() == 6);
+
+    // a firmware error mid-way unwinds what was created
+    sim.tx_msgs.clear();
+    sim.fail_tx_at = sim.ipc_tx_count + 3; // the second COMP_NEW-ish message
+    CHECK(sof_pipe_setup_pcm(&pipe, t, 0, SOF_IPC_STREAM_PLAYBACK, 2, dsp_send, &dsp) == -22);
+    CHECK(pipe.complete == 0 && pipe.num_created == 0 && pipe.pipeline_created == 0);
+    CHECK(sim.tx_msgs.size() == 4 + 2 + 1); // 4 sent (last failed), 2 frees, pipe free
+    sim.fail_tx_at = -1;
+    delete t;
+}
+
 int main(int argc, char **argv) {
     test_format();
     test_happy_path();
@@ -340,7 +414,10 @@ int main(int argc, char **argv) {
     test_bad_abi();
     test_no_windows_anywhere();
     test_bad_manifest();
-    test_real_firmware_manifest(argc > 1 ? argv[1] : "firmware/intel/sof/community/sof-glk.ri");
+    const char *fw = argc > 1 ? argv[1] : "firmware/intel/sof/community/sof-glk.ri";
+    const char *tplg = argc > 2 ? argv[2] : "firmware/intel/sof-tplg/sof-glk-da7219.tplg";
+    test_real_firmware_manifest(fw);
+    test_speaker_pipeline_e2e(fw, tplg);
     if (g_failures) {
         std::printf("test_boot_sim: %d failure(s)\n", g_failures);
         return 1;

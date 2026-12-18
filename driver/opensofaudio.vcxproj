@@ -54,6 +54,8 @@
   <ItemGroup>
     <ClCompile Include="opensofaudio.cpp" />
     <ClCompile Include="..\src\sof\sof_dsp.cpp" />
+    <ClCompile Include="..\src\sof\sof_tplg.cpp" />
+    <ClCompile Include="..\src\sof\sof_pipe.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="adsp_bus.h" />
@@ -61,6 +63,8 @@
     <ClInclude Include="..\src\sof\sof_ipc3.h" />
     <ClInclude Include="..\src\sof\sof_hw_cavs15.h" />
     <ClInclude Include="..\src\sof\sof_types.h" />
+    <ClInclude Include="..\src\sof\sof_tplg.h" />
+    <ClInclude Include="..\src\sof\sof_pipe.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

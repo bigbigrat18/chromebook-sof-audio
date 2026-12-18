@@ -19,6 +19,9 @@ typedef __int64 int64_t;
 #ifndef _SIZE_T_DEFINED
 typedef unsigned __int64 size_t;
 #endif
+#ifndef offsetof
+#define offsetof(t, m) ((size_t)&(((t *)0)->m))
+#endif
 #define sof_memcpy(d, s, n) RtlCopyMemory((d), (s), (n))
 #define sof_memset(d, v, n) RtlFillMemory((d), (n), (UCHAR)(v))
 #else

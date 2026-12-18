@@ -39,6 +39,17 @@ foreach ($d in $devs) {
     if ($p.OpenSofFirmwareVersion) {
         Write-Host ("Firmware   : {0}" -f $p.OpenSofFirmwareVersion)
     }
+    function Get-Signed($v) { [BitConverter]::ToInt32([BitConverter]::GetBytes([uint32]([int64]$v -band 0xFFFFFFFF)), 0) }
+    if ($null -ne $p.OpenSofTplgStatus) {
+        $t = Get-Signed $p.OpenSofTplgStatus
+        $txt = switch ($t) { 0 { "OK - $($p.OpenSofTplg)" } 1 { 'not run' } default { "failed ($t)" } }
+        Write-Host ("Topology   : {0}" -f $txt)
+    }
+    if ($null -ne $p.OpenSofSpeakerPipe) {
+        $s = Get-Signed $p.OpenSofSpeakerPipe
+        $txt = switch ($s) { 0 { 'OK' } 1 { 'not run' } default { "failed ($s) - $($p.OpenSofSpeakerPipeFailed)" } }
+        Write-Host ("Speaker pipe: {0} ({1} IPCs)" -f $txt, $p.OpenSofSpeakerPipeMsgs)
+    }
     Write-Host ""
     Write-Host "--- boot log ---"
     $p.OpenSofBootLog | ForEach-Object { Write-Host $_ }

@@ -3,7 +3,8 @@
 // SOF IPC3 ABI subset needed by this driver.
 //
 // Derived from the Linux kernel headers include/sound/sof/header.h,
-// include/sound/sof/info.h and include/uapi/sound/sof/abi.h, which are dual
+// include/sound/sof/info.h, topology.h, dai.h, dai-intel.h, stream.h and
+// include/uapi/sound/sof/abi.h, which are dual
 // licensed (GPL-2.0 OR BSD-3-Clause); used here under BSD-3-Clause.
 // Copyright(c) 2018 Intel Corporation.
 
@@ -59,6 +60,48 @@
 #define SOF_IPC_STREAM_TRIG_START SOF_CMD_TYPE(0x004)
 #define SOF_IPC_STREAM_TRIG_STOP SOF_CMD_TYPE(0x005)
 #define SOF_IPC_STREAM_POSITION SOF_CMD_TYPE(0x00a)
+
+#define SOF_IPC_COMP_SET_VALUE SOF_CMD_TYPE(0x001)
+#define SOF_IPC_COMP_GET_VALUE SOF_CMD_TYPE(0x002)
+
+// component types (enum sof_comp_type)
+#define SOF_COMP_HOST 1
+#define SOF_COMP_DAI 2
+#define SOF_COMP_VOLUME 5
+#define SOF_COMP_MIXER 6
+#define SOF_COMP_BUFFER 12
+
+// frame formats (enum sof_ipc_frame)
+#define SOF_IPC_FRAME_S16_LE 0
+#define SOF_IPC_FRAME_S24_4LE 1
+#define SOF_IPC_FRAME_S32_LE 2
+#define SOF_IPC_FRAME_FLOAT 3
+
+#define SOF_IPC_STREAM_PLAYBACK 0
+#define SOF_IPC_STREAM_CAPTURE 1
+
+// DAI types (enum sof_ipc_dai_type)
+#define SOF_DAI_INTEL_NONE 0
+#define SOF_DAI_INTEL_SSP 1
+#define SOF_DAI_INTEL_DMIC 2
+#define SOF_DAI_INTEL_HDA 3
+
+// DAI format bits
+#define SOF_DAI_FMT_I2S 1
+#define SOF_DAI_FMT_FORMAT_MASK 0x000f
+#define SOF_DAI_FMT_NB_NF (0 << 8)
+#define SOF_DAI_FMT_NB_IF (2 << 8)
+#define SOF_DAI_FMT_IB_NF (3 << 8)
+#define SOF_DAI_FMT_IB_IF (4 << 8)
+#define SOF_DAI_FMT_CBP_CFP (0 << 12)
+#define SOF_DAI_FMT_CBC_CFP (2 << 12)
+#define SOF_DAI_FMT_CBP_CFC (3 << 12)
+#define SOF_DAI_FMT_CBC_CFC (4 << 12)
+#define SOF_DAI_CONFIG_FLAGS_NONE 0
+#define SOF_DAI_CONFIG_FLAGS_HW_PARAMS SOF_BIT(0)
+#define SOF_DAI_CONFIG_FLAGS_HW_FREE SOF_BIT(1)
+
+#define SOF_UUID_SIZE 16
 
 #define SOF_IPC_MSG_MAX_SIZE 384
 #define SOF_IPC_MAX_ELEMS 16
@@ -170,6 +213,135 @@ struct sof_ext_man_elem_header {
     uint32_t size;  // including this header
 } SOF_PACKED;
 
+// --- topology messages (topology.h) ---
+struct sof_ipc_comp {
+    struct sof_ipc_cmd_hdr hdr;
+    uint32_t id;
+    uint32_t type;
+    uint32_t pipeline_id;
+    uint32_t core;
+    uint32_t ext_data_length; // bytes of extended data (UUID) after the struct
+} SOF_PACKED;
+
+struct sof_ipc_comp_config {
+    struct sof_ipc_cmd_hdr hdr;
+    uint32_t periods_sink;
+    uint32_t periods_source;
+    uint32_t reserved1;
+    uint32_t frame_fmt;
+    uint32_t xrun_action;
+    uint32_t reserved[2];
+} SOF_PACKED;
+
+struct sof_ipc_comp_host {
+    struct sof_ipc_comp comp;
+    struct sof_ipc_comp_config config;
+    uint32_t direction;
+    uint32_t no_irq;
+    uint32_t dmac_config;
+} SOF_PACKED;
+
+struct sof_ipc_comp_dai {
+    struct sof_ipc_comp comp;
+    struct sof_ipc_comp_config config;
+    uint32_t direction;
+    uint32_t dai_index;
+    uint32_t type;
+    uint32_t reserved;
+} SOF_PACKED;
+
+struct sof_ipc_comp_mixer {
+    struct sof_ipc_comp comp;
+    struct sof_ipc_comp_config config;
+} SOF_PACKED;
+
+struct sof_ipc_comp_volume {
+    struct sof_ipc_comp comp;
+    struct sof_ipc_comp_config config;
+    uint32_t channels;
+    uint32_t min_value;
+    uint32_t max_value;
+    uint32_t ramp;
+    uint32_t initial_ramp;
+} SOF_PACKED;
+
+struct sof_ipc_buffer {
+    struct sof_ipc_comp comp;
+    uint32_t size;
+    uint32_t caps;
+    uint32_t flags;
+    uint32_t reserved;
+} SOF_PACKED;
+
+struct sof_ipc_free {
+    struct sof_ipc_cmd_hdr hdr;
+    uint32_t id;
+} SOF_PACKED;
+
+struct sof_ipc_pipe_new {
+    struct sof_ipc_cmd_hdr hdr;
+    uint32_t comp_id;
+    uint32_t pipeline_id;
+    uint32_t sched_id;
+    uint32_t core;
+    uint32_t period;
+    uint32_t priority;
+    uint32_t period_mips;
+    uint32_t frames_per_sched;
+    uint32_t xrun_limit_usecs;
+    uint32_t time_domain;
+} SOF_PACKED;
+
+struct sof_ipc_pipe_ready {
+    struct sof_ipc_cmd_hdr hdr;
+    uint32_t comp_id;
+} SOF_PACKED;
+
+struct sof_ipc_pipe_comp_connect {
+    struct sof_ipc_cmd_hdr hdr;
+    uint32_t source_id;
+    uint32_t sink_id;
+} SOF_PACKED;
+
+// --- DAI config (dai.h, dai-intel.h) ---
+struct sof_ipc_dai_ssp_params {
+    struct sof_ipc_hdr hdr;
+    uint16_t reserved1;
+    uint16_t mclk_id;
+    uint32_t mclk_rate;
+    uint32_t fsync_rate;
+    uint32_t bclk_rate;
+    uint32_t tdm_slots;
+    uint32_t rx_slots;
+    uint32_t tx_slots;
+    uint32_t sample_valid_bits;
+    uint16_t tdm_slot_width;
+    uint16_t reserved2;
+    uint32_t mclk_direction;
+    uint16_t frame_pulse_width;
+    uint16_t tdm_per_slot_padding_flag;
+    uint32_t clks_control;
+    uint32_t quirks;
+    uint32_t bclk_delay;
+} SOF_PACKED;
+
+// The firmware's struct ends in a union whose biggest member (DMIC params)
+// makes the whole message 216 bytes; Linux always sends the full size.
+#define SOF_IPC_DAI_CONFIG_SIZE 216
+struct sof_ipc_dai_config {
+    struct sof_ipc_cmd_hdr hdr;
+    uint32_t type;
+    uint32_t dai_index;
+    uint16_t format;
+    uint8_t group_id;
+    uint8_t flags;
+    uint32_t reserved[8];
+    union {
+        struct sof_ipc_dai_ssp_params ssp;
+        uint8_t raw[SOF_IPC_DAI_CONFIG_SIZE - 52];
+    };
+} SOF_PACKED;
+
 SOF_PACKED_END
 
 #ifdef __cplusplus
@@ -178,4 +350,17 @@ static_assert(sizeof(struct sof_ipc_reply) == 12, "abi");
 static_assert(sizeof(struct sof_ipc_fw_version) == 60, "abi");
 static_assert(sizeof(struct sof_ipc_fw_ready) == 108, "abi");
 static_assert(sizeof(struct sof_ipc_window_elem) == 24, "abi");
+static_assert(sizeof(struct sof_ipc_comp) == 28, "abi");
+static_assert(sizeof(struct sof_ipc_comp_config) == 36, "abi");
+static_assert(sizeof(struct sof_ipc_comp_host) == 76, "abi");
+static_assert(sizeof(struct sof_ipc_comp_dai) == 80, "abi");
+static_assert(sizeof(struct sof_ipc_comp_mixer) == 64, "abi");
+static_assert(sizeof(struct sof_ipc_comp_volume) == 84, "abi");
+static_assert(sizeof(struct sof_ipc_buffer) == 44, "abi");
+static_assert(sizeof(struct sof_ipc_pipe_new) == 48, "abi");
+static_assert(sizeof(struct sof_ipc_pipe_ready) == 12, "abi");
+static_assert(sizeof(struct sof_ipc_pipe_comp_connect) == 16, "abi");
+static_assert(sizeof(struct sof_ipc_dai_ssp_params) == 60, "abi");
+static_assert(sizeof(struct sof_ipc_dai_config) == SOF_IPC_DAI_CONFIG_SIZE, "abi");
+static_assert(offsetof(struct sof_ipc_dai_config, ssp) == 52, "abi");
 #endif
