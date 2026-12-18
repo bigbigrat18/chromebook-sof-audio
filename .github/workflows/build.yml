@@ -52,7 +52,7 @@ jobs:
           Copy-Item scripts\diag.ps1 package\
           Copy-Item scripts\uninstall.ps1 package\
 
-          $version = "0.1.${{ github.run_number }}.0"
+          $version = "1.0.0.${{ github.run_number }}"
           & "$bin\stampinf.exe" -f "$pkg\opensofaudio.inf" -d '*' -a amd64 -v $version
           if ($LASTEXITCODE) { throw "stampinf failed" }
 

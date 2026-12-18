@@ -126,8 +126,10 @@ interface, so the codec isn't involved.
   and the MAX98357A was switched on through the CsAudio callback.
 - **2026-12-18, build 13: Windows audio works! 🎉** The "Speakers" WaveRT
   endpoint (48 kHz / 16-bit / stereo) shows up in Sound settings and plays
-  normally from apps. Known issue: sleep/resume bluescreens (no power
-  management yet), seen on build 8.
+  normally from apps.
+- **Sleep:** a sleep of roughly 20+ minutes bluescreens on wake (no power
+  management yet). Short sleeps may survive. Tracked as a known issue for after 1.0.0.
+- **1.0.0:** boot beep removed; released with the speaker endpoint.
 
 ## Speaker pipeline (from `sof-glk-da7219.tplg`)
 
