@@ -38,6 +38,27 @@ Include   = ks.inf, wdmaudio.inf
 Needs     = KS.Registration, WDMAUDIO.Registration
 CopyFiles = OpenSof.CopySys, OpenSof.CopyFw
 
+[OpenSof_Install.NT.Interfaces]
+AddInterface = %KSCATEGORY_AUDIO%,    %KSNAME_Wave%,     OpenSof.I.Wave
+AddInterface = %KSCATEGORY_RENDER%,   %KSNAME_Wave%,     OpenSof.I.Wave
+AddInterface = %KSCATEGORY_REALTIME%, %KSNAME_Wave%,     OpenSof.I.Wave
+AddInterface = %KSCATEGORY_AUDIO%,    %KSNAME_Topology%, OpenSof.I.Topo
+AddInterface = %KSCATEGORY_TOPOLOGY%, %KSNAME_Topology%, OpenSof.I.Topo
+
+[OpenSof.I.Wave]
+AddReg = OpenSof.I.Wave.AddReg
+
+[OpenSof.I.Wave.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%OpenSof.Wave.Name%
+
+[OpenSof.I.Topo]
+AddReg = OpenSof.I.Topo.AddReg
+
+[OpenSof.I.Topo.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%OpenSof.Topo.Name%
+
 [OpenSof.CopySys]
 opensofaudio.sys
 
@@ -61,3 +82,13 @@ MfgName         = "OpenSOF Project"
 DiskName        = "OpenSOF Audio Install Disk"
 DeviceDesc.GLK  = "OpenSOF Audio DSP (Gemini Lake)"
 SvcDesc         = "OpenSOF Audio DSP driver"
+
+KSNAME_Wave         = "Wave"
+KSNAME_Topology     = "Topology"
+OpenSof.Wave.Name   = "OpenSOF Speakers Wave"
+OpenSof.Topo.Name   = "OpenSOF Speakers Topology"
+Proxy.CLSID         = "{17CCA71B-ECD7-11D0-B908-00A0C9223196}"
+KSCATEGORY_AUDIO    = "{6994AD04-93EF-11D0-A3CC-00A0C9223196}"
+KSCATEGORY_RENDER   = "{65E8773E-8F56-11D0-A3B9-00A0C9223196}"
+KSCATEGORY_REALTIME = "{EB115FFC-10C8-4964-831D-6DCB02E6F23F}"
+KSCATEGORY_TOPOLOGY = "{DDA54A40-1E4C-11D1-A050-405705C10000}"
