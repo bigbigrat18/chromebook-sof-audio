@@ -15,8 +15,8 @@ alongside CoolStar's **free, open-source** bus and codec drivers.
 | Bind to the DSP device from `sklhdaudbus` | ✅ works on fleex |
 | Boot SOF firmware (ROM init → code loader → FW_READY) | ✅ works on fleex (SOF 2.2.0, ABI 3.22.1) |
 | IPC3 round trip (host → DSP → host) | ✅ works on fleex |
-| Topology parse (`sof-glk-da7219.tplg`) | ✅ unit-tested against the real file |
-| Speaker pipeline setup over IPC3 (PCM 0 → SSP1) | 🧪 built, waiting on a hardware run |
+| Topology parse (`sof-glk-da7219.tplg`) | ✅ works on fleex |
+| Speaker pipeline setup over IPC3 (PCM 0 → SSP1) | ✅ works on fleex (all 12 IPCs accepted) |
 | Speaker playback (WaveRT) | todo |
 | Headphones / jack, DMIC, headset mic | todo |
 | Sleep / resume | todo |

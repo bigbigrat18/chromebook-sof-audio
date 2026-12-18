@@ -115,6 +115,11 @@ interface, so the codec isn't involved.
   host->dsp `0xa0000` (+0x2000), stream `0xc1000`. IPC ping (PM_CTX_SIZE) OK.
   Also seen: ACPI NHLT present (3684 bytes); before boot, ADSPCS = `0x303` and
   PPCTL = `0x40000000`.
+- **2026-12-18, build 6:** topology parsed (60 widgets, 28 routes, 6 PCMs,
+  6 links) and the **speaker pipeline was accepted by the firmware**: all 12
+  IPCs (PIPE_NEW, 3x COMP_NEW, 2x BUFFER_NEW, DAI_CONFIG for SSP1 fmt
+  `0x4001` 48 kHz 2x16-bit BCLK 1.536 MHz, 4x COMP_CONNECT, PIPE_COMPLETE)
+  returned 0. ROM init again OK on attempt 1.
 
 ## Speaker pipeline (from `sof-glk-da7219.tplg`)
 
