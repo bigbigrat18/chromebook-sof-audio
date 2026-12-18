@@ -120,6 +120,10 @@ interface, so the codec isn't involved.
   IPCs (PIPE_NEW, 3x COMP_NEW, 2x BUFFER_NEW, DAI_CONFIG for SSP1 fmt
   `0x4001` 48 kHz 2x16-bit BCLK 1.536 MHz, 4x COMP_CONNECT, PIPE_COMPLETE)
   returned 0. ROM init again OK on attempt 1.
+- **2026-12-18, build 8: first sound! 🔊** Boot beep (1 kHz, s16 stereo 48 kHz,
+  1.5 s) was heard from the speakers. HDA host stream tag 1, PCM_PARAMS /
+  TRIG_START / TRIG_STOP / PCM_FREE all returned 0, host DMA position moving,
+  and the MAX98357A was switched on through the CsAudio callback.
 
 ## Speaker pipeline (from `sof-glk-da7219.tplg`)
 
