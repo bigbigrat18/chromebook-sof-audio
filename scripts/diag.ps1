@@ -55,6 +55,14 @@ foreach ($d in $devs) {
         $txt = switch ($b) { 0 { 'played (did you hear it?)' } 1 { 'not run' } default { "failed ($b)" } }
         Write-Host ("Boot beep  : {0}" -f $txt)
     }
+    if ($null -ne $p.OpenSofEndpoints) {
+        $e = Get-Signed $p.OpenSofEndpoints
+        $txt = switch ($e) { 0 { 'registered' } 1 { 'not run' } default { ("failed (0x{0:X8})" -f $p.OpenSofEndpoints) } }
+        Write-Host ("Endpoints  : {0}" -f $txt)
+        Write-Host ("Streams    : {0} start(s), last error {1}" -f $p.OpenSofStreamStarts, (Get-Signed $p.OpenSofStreamLastError))
+    }
+    Get-PnpDevice -Class AudioEndpoint -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'OK' } |
+        ForEach-Object { Write-Host ("Endpoint   : {0}" -f $_.FriendlyName) }
     Write-Host ""
     Write-Host "--- boot log ---"
     $p.OpenSofBootLog | ForEach-Object { Write-Host $_ }
