@@ -8,6 +8,7 @@
 #include <initguid.h>
 #include <wdmguid.h>
 #include <hidclass.h>
+#include <hidusage.h>
 #include <hidpi.h>
 
 #include "opensof_jack.h"
