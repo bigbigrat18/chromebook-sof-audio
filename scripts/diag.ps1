@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Prints the OpenSOF Audio device state and the DSP boot diagnostics the
+# driver writes to the registry. Paste the output when reporting results.
+
+$devs = Get-PnpDevice | Where-Object { $_.InstanceId -like 'CSAUDIO\ADSP*' }
+if (-not $devs) {
+    Write-Warning "No CSAUDIO\ADSP device found. Is CoolStar's sklhdaudbus (HD Audio bus) driver installed?"
+    exit 1
+}
+
+foreach ($d in $devs) {
+    Write-Host "=== $($d.FriendlyName) ==="
+    Write-Host "InstanceId : $($d.InstanceId)"
+    Write-Host "Status     : $($d.Status)"
+    $prob = (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_ProblemCode' -ErrorAction SilentlyContinue).Data
+    Write-Host "Problem    : $prob"
+    $drv = (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_DriverVersion' -ErrorAction SilentlyContinue).Data
+    Write-Host "Driver ver : $drv"
+
+    $key = "HKLM:\SYSTEM\CurrentControlSet\Enum\$($d.InstanceId)\Device Parameters"
+    $p = Get-ItemProperty -Path $key -ErrorAction SilentlyContinue
+    if (-not $p -or -not $p.OpenSofBootStage) {
+        Write-Warning "No OpenSOF diagnostics yet (driver not loaded on this device?)"
+        continue
+    }
+    Write-Host ""
+    Write-Host ("Boot stage : {0}" -f $p.OpenSofBootStage)
+    Write-Host ("NTSTATUS   : 0x{0:X8}" -f $p.OpenSofBootStatus)
+    Write-Host ("SOF error  : {0}" -f [int32]$p.OpenSofSofError)
+    Write-Host ("ROM status : 0x{0:X8}" -f $p.OpenSofRomStatus)
+    Write-Host ("ROM error  : 0x{0:X8}" -f $p.OpenSofRomError)
+    Write-Host ("Attempts   : {0}" -f $p.OpenSofBootAttempts)
+    if ($p.OpenSofFirmwareVersion) {
+        Write-Host ("Firmware   : {0}" -f $p.OpenSofFirmwareVersion)
+    }
+    Write-Host ""
+    Write-Host "--- boot log ---"
+    $p.OpenSofBootLog | ForEach-Object { Write-Host $_ }
+}

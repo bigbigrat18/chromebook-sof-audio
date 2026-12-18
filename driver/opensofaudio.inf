@@ -1,0 +1,63 @@
+;
+; OpenSOF Audio - open-source Sound Open Firmware driver for Chromebooks
+; SPDX-License-Identifier: BSD-3-Clause
+;
+; Binds to the Audio DSP child device created by CoolStar's sklhdaudbus.
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = MEDIA
+ClassGuid   = {4d36e96c-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+DriverVer   = 12/19/2026,0.1.0.0
+CatalogFile = opensofaudio.cat
+PnpLockdown = 1
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+opensofaudio.sys     = 1
+sof-glk.ri           = 1
+sof-glk-da7219.tplg  = 1
+
+[DestinationDirs]
+OpenSof.CopySys = 12
+OpenSof.CopyFw  = 12,opensof
+
+[Manufacturer]
+%MfgName% = OpenSof,NTamd64
+
+[OpenSof.NTamd64]
+; Gemini Lake (e.g. Dell Chromebook 3100 "fleex")
+%DeviceDesc.GLK% = OpenSof_Install, CSAUDIO\ADSP&CTLR_VEN_8086&CTLR_DEV_3198
+
+[OpenSof_Install.NT]
+Include   = ks.inf, wdmaudio.inf
+Needs     = KS.Registration, WDMAUDIO.Registration
+CopyFiles = OpenSof.CopySys, OpenSof.CopyFw
+
+[OpenSof.CopySys]
+opensofaudio.sys
+
+[OpenSof.CopyFw]
+sof-glk.ri
+sof-glk-da7219.tplg
+
+[OpenSof_Install.NT.Services]
+AddService = opensofaudio, 0x00000002, OpenSof_Service
+
+[OpenSof_Service]
+DisplayName   = %SvcDesc%
+ServiceType   = 1   ; SERVICE_KERNEL_DRIVER
+StartType     = 3   ; SERVICE_DEMAND_START
+ErrorControl  = 1   ; SERVICE_ERROR_NORMAL
+ServiceBinary = %12%\opensofaudio.sys
+
+[Strings]
+ProviderName    = "OpenSOF Project"
+MfgName         = "OpenSOF Project"
+DiskName        = "OpenSOF Audio Install Disk"
+DeviceDesc.GLK  = "OpenSOF Audio DSP (Gemini Lake)"
+SvcDesc         = "OpenSOF Audio DSP driver"

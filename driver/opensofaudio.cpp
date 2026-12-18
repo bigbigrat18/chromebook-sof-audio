@@ -1,0 +1,577 @@
+// SPDX-License-Identifier: BSD-3-Clause
+//
+// OpenSOF Audio: free, open-source Windows driver for the Intel audio DSP
+// on Chromebooks, using Sound Open Firmware.
+//
+// Milestone 1: bind to the DSP child of sklhdaudbus, boot SOF firmware and
+// report what happened in the registry (Device Parameters). No audio
+// endpoints yet.
+
+#include <ntddk.h>
+#include <initguid.h>
+#include <portcls.h>
+#include <ntstrsafe.h>
+
+#include "adsp_bus.h"
+#include "sof_dsp.h"
+#include "sof_hw_cavs15.h"
+
+#define OSOF_POOL_TAG 'FOSO'
+#define OSOF_FW_DIR L"\\SystemRoot\\System32\\drivers\\opensof\\"
+#define OSOF_LOG_SIZE 8192
+
+typedef struct _OSOF_CONTEXT {
+    PDEVICE_OBJECT Pdo;
+    BOOLEAN HaveBus;
+    ADSP_BUS_INTERFACE Bus;
+    ADSP_PCI_BAR HdaBar;
+    ADSP_PCI_BAR AdspBar;
+    PUCHAR Ppcap;
+    ADSP_NHLT_INFO Nhlt;
+    BOOLEAN PoweredD0;
+    BOOLEAN GprocEnabled;
+
+    // code loader
+    HANDLE ClStream;
+    PVOID ClBuffer;
+    ULONG ClSize;
+
+    struct sof_dsp Dsp;
+
+    // boot log, NUL separated lines (REG_MULTI_SZ is built from it)
+    char Log[OSOF_LOG_SIZE];
+    ULONG LogLen;
+} OSOF_CONTEXT, *POSOF_CONTEXT;
+
+static POSOF_CONTEXT GetContext(PDEVICE_OBJECT Fdo)
+{
+    return (POSOF_CONTEXT)((PUCHAR)Fdo->DeviceExtension + PORT_CLASS_DEVICE_EXTENSION_SIZE);
+}
+
+// ---------------------------------------------------------------------------
+// Logging (DbgPrint + in-memory log that ends up in the registry)
+// ---------------------------------------------------------------------------
+
+static void LogLine(POSOF_CONTEXT ctx, const char *line)
+{
+    DbgPrintEx(DPFLTR_IHVAUDIO_ID, DPFLTR_ERROR_LEVEL, "opensof: %s\n", line);
+    size_t len = strlen(line);
+    if (ctx->LogLen + len + 2 >= OSOF_LOG_SIZE)
+        return;
+    RtlCopyMemory(&ctx->Log[ctx->LogLen], line, len);
+    ctx->LogLen += (ULONG)len;
+    ctx->Log[ctx->LogLen++] = '\0';
+}
+
+static void Logf(POSOF_CONTEXT ctx, const char *fmt, ...)
+{
+    char line[192];
+    va_list ap;
+    va_start(ap, fmt);
+    RtlStringCbVPrintfA(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    LogLine(ctx, line);
+}
+
+// ---------------------------------------------------------------------------
+// Registry diagnostics: HKLM\SYSTEM\CurrentControlSet\Enum\<instance>\Device Parameters
+// ---------------------------------------------------------------------------
+
+static void RegSetString(HANDLE key, PCWSTR name, const char *ascii)
+{
+    WCHAR buf[128];
+    ULONG i = 0;
+    for (; ascii[i] && i < 127; i++)
+        buf[i] = (WCHAR)(UCHAR)ascii[i];
+    buf[i] = L'\0';
+    UNICODE_STRING us;
+    RtlInitUnicodeString(&us, name);
+    ZwSetValueKey(key, &us, 0, REG_SZ, buf, (i + 1) * sizeof(WCHAR));
+}
+
+static void RegSetDword(HANDLE key, PCWSTR name, ULONG value)
+{
+    UNICODE_STRING us;
+    RtlInitUnicodeString(&us, name);
+    ZwSetValueKey(key, &us, 0, REG_DWORD, &value, sizeof(value));
+}
+
+static void WriteDiagnostics(POSOF_CONTEXT ctx, NTSTATUS bootStatus)
+{
+    HANDLE key = NULL;
+    NTSTATUS status = IoOpenDeviceRegistryKey(ctx->Pdo, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE, &key);
+    if (!NT_SUCCESS(status)) {
+        DbgPrintEx(DPFLTR_IHVAUDIO_ID, DPFLTR_ERROR_LEVEL, "opensof: cannot open device key %x\n", status);
+        return;
+    }
+
+    const struct sof_dsp *dsp = &ctx->Dsp;
+    char tmp[96];
+
+    RegSetString(key, L"OpenSofBootStage", sof_stage_name(dsp->stage));
+    RegSetDword(key, L"OpenSofBootStatus", (ULONG)bootStatus);
+    RegSetDword(key, L"OpenSofSofError", (ULONG)dsp->last_error);
+    RegSetDword(key, L"OpenSofRomStatus", dsp->last_rom_status);
+    RegSetDword(key, L"OpenSofRomError", dsp->last_rom_error);
+    RegSetDword(key, L"OpenSofBootAttempts", dsp->boot_attempts);
+    if (dsp->booted) {
+        const struct sof_ipc_fw_version *v = &dsp->fw_ready.version;
+        char tag[7];
+        RtlCopyMemory(tag, v->tag, 6);
+        tag[6] = '\0';
+        RtlStringCbPrintfA(tmp, sizeof(tmp), "%u.%u.%u build %u (%s) ABI %u.%u.%u", v->major, v->minor,
+                           v->micro, v->build, tag, SOF_ABI_VERSION_MAJOR(v->abi_version),
+                           SOF_ABI_VERSION_MINOR(v->abi_version), SOF_ABI_VERSION_PATCH(v->abi_version));
+        RegSetString(key, L"OpenSofFirmwareVersion", tmp);
+    }
+
+    // log as REG_MULTI_SZ
+    SIZE_T wcount = (SIZE_T)ctx->LogLen + 1;
+    PWCHAR wlog = (PWCHAR)ExAllocatePool2(POOL_FLAG_PAGED, wcount * sizeof(WCHAR), OSOF_POOL_TAG);
+    if (wlog) {
+        for (ULONG i = 0; i < ctx->LogLen; i++)
+            wlog[i] = (WCHAR)(UCHAR)ctx->Log[i];
+        wlog[ctx->LogLen] = L'\0';
+        UNICODE_STRING us;
+        RtlInitUnicodeString(&us, L"OpenSofBootLog");
+        ZwSetValueKey(key, &us, 0, REG_MULTI_SZ, wlog, (ULONG)(wcount * sizeof(WCHAR)));
+        ExFreePoolWithTag(wlog, OSOF_POOL_TAG);
+    }
+    ZwClose(key);
+}
+
+// ---------------------------------------------------------------------------
+// Bus interface
+// ---------------------------------------------------------------------------
+
+static NTSTATUS QueryBusInterface(POSOF_CONTEXT ctx)
+{
+    KEVENT event;
+    IO_STATUS_BLOCK iosb;
+    KeInitializeEvent(&event, NotificationEvent, FALSE);
+
+    // Ask the PDO (the sklhdaudbus child) directly; it answers through
+    // WdfDeviceAddQueryInterface.
+    PDEVICE_OBJECT target = ctx->Pdo;
+    ObReferenceObject(target);
+    PIRP irp = IoBuildSynchronousFsdRequest(IRP_MJ_PNP, target, NULL, 0, NULL, &event, &iosb);
+    if (!irp) {
+        ObDereferenceObject(target);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
+
+    RtlZeroMemory(&ctx->Bus, sizeof(ctx->Bus));
+    PIO_STACK_LOCATION sl = IoGetNextIrpStackLocation(irp);
+    sl->MinorFunction = IRP_MN_QUERY_INTERFACE;
+    sl->Parameters.QueryInterface.InterfaceType = &GUID_ADSP_BUS_INTERFACE;
+    sl->Parameters.QueryInterface.Size = sizeof(ADSP_BUS_INTERFACE);
+    sl->Parameters.QueryInterface.Version = ADSP_BUS_INTERFACE_VERSION;
+    sl->Parameters.QueryInterface.Interface = (PINTERFACE)&ctx->Bus;
+    sl->Parameters.QueryInterface.InterfaceSpecificData = NULL;
+
+    NTSTATUS status = IoCallDriver(target, irp);
+    if (status == STATUS_PENDING) {
+        KeWaitForSingleObject(&event, Executive, KernelMode, FALSE, NULL);
+        status = iosb.Status;
+    }
+    ObDereferenceObject(target);
+
+    if (NT_SUCCESS(status) && (ctx->Bus.Size < sizeof(ADSP_BUS_INTERFACE) || !ctx->Bus.GetResources))
+        status = STATUS_NOT_SUPPORTED;
+    return status;
+}
+
+// ---------------------------------------------------------------------------
+// HAL for the portable SOF core
+// ---------------------------------------------------------------------------
+
+static uint32_t HalRead32(void *c, uint32_t off)
+{
+    POSOF_CONTEXT ctx = (POSOF_CONTEXT)c;
+    if (off + 4 > ctx->AdspBar.Len)
+        return 0xFFFFFFFF;
+    return READ_REGISTER_ULONG((volatile ULONG *)(ctx->AdspBar.Base.baseptr + off));
+}
+
+static void HalWrite32(void *c, uint32_t off, uint32_t v)
+{
+    POSOF_CONTEXT ctx = (POSOF_CONTEXT)c;
+    if (off + 4 > ctx->AdspBar.Len)
+        return;
+    WRITE_REGISTER_ULONG((volatile ULONG *)(ctx->AdspBar.Base.baseptr + off), v);
+}
+
+static void HalDelayUs(void *c, uint32_t us)
+{
+    UNREFERENCED_PARAMETER(c);
+    if (us <= 1000) {
+        KeStallExecutionProcessor(us);
+    } else {
+        LARGE_INTEGER t;
+        t.QuadPart = -(LONGLONG)us * 10;
+        KeDelayExecutionThread(KernelMode, FALSE, &t);
+    }
+}
+
+static void HalLog(void *c, const char *line)
+{
+    LogLine((POSOF_CONTEXT)c, line);
+}
+
+static void HalClCleanup(void *c);
+
+static int HalClPrepare(void *c, const void *fw, uint32_t size, uint32_t *streamTag)
+{
+    POSOF_CONTEXT ctx = (POSOF_CONTEXT)c;
+    PHYSICAL_ADDRESS low, high, boundary;
+    low.QuadPart = 0;
+    high.QuadPart = 0xFFFFFFFF;  // stay below 4 GB, like the bus does for BDLs
+    boundary.QuadPart = 0;
+
+    ctx->ClBuffer = MmAllocateContiguousMemorySpecifyCache(size, low, high, boundary, MmCached);
+    if (!ctx->ClBuffer) {
+        Logf(ctx, "cl: cannot allocate %u bytes of DMA memory", size);
+        return SOF_ERR_NOMEM;
+    }
+    ctx->ClSize = size;
+    RtlCopyMemory(ctx->ClBuffer, fw, size);
+
+    HDAUDIO_STREAM_FORMAT fmt;
+    RtlZeroMemory(&fmt, sizeof(fmt));
+    fmt.SampleRate = 48000;  // with 32-bit/1ch this is HDA format 0x40
+    fmt.ValidBitsPerSample = 32;
+    fmt.ContainerSize = 32;
+    fmt.NumberOfChannels = 1;
+
+    UINT8 tag = 0;
+    NTSTATUS status = ctx->Bus.GetRenderStream(ctx->Bus.Context, fmt, &ctx->ClStream, &tag);
+    if (!NT_SUCCESS(status)) {
+        Logf(ctx, "cl: GetRenderStream failed %08x", status);
+        ctx->ClStream = NULL;
+        HalClCleanup(c);
+        return SOF_ERR_IO;
+    }
+
+    PADSP_BDL_ENTRY bdl = NULL;
+    status = ctx->Bus.PrepareDSP(ctx->Bus.Context, ctx->ClStream, size, 2, (PVOID *)&bdl);
+    if (!NT_SUCCESS(status) || !bdl) {
+        Logf(ctx, "cl: PrepareDSP failed %08x", status);
+        HalClCleanup(c);
+        return SOF_ERR_IO;
+    }
+
+    // two BDL entries covering the buffer (HDA needs at least two);
+    // the split point is kept 128-byte aligned
+    PHYSICAL_ADDRESS pa = MmGetPhysicalAddress(ctx->ClBuffer);
+    ULONG first = (size / 2) & ~127u;
+    if (first == 0)
+        first = size;
+    ULONG second = size - first;
+    bdl[0].lowAddr = pa.LowPart;
+    bdl[0].highAddr = (UINT32)pa.HighPart;
+    bdl[0].len = first;
+    bdl[0].ioc = second ? 0 : 1;
+    PHYSICAL_ADDRESS pa2;
+    pa2.QuadPart = pa.QuadPart + first;
+    bdl[1].lowAddr = pa2.LowPart;
+    bdl[1].highAddr = (UINT32)pa2.HighPart;
+    bdl[1].len = second;
+    bdl[1].ioc = 1;
+    KeMemoryBarrier();
+
+    if (ctx->Bus.DSPEnableSPIB)
+        ctx->Bus.DSPEnableSPIB(ctx->Bus.Context, ctx->ClStream, size);
+
+    Logf(ctx, "cl: buffer pa %08x%08x size %u split %u/%u tag %u", (ULONG)pa.HighPart, pa.LowPart,
+         size, first, second, tag);
+    *streamTag = tag;
+    return SOF_OK;
+}
+
+static int HalClTrigger(void *c, int start)
+{
+    POSOF_CONTEXT ctx = (POSOF_CONTEXT)c;
+    if (!ctx->ClStream)
+        return SOF_ERR_IO;
+    ctx->Bus.TriggerDSP(ctx->Bus.Context, ctx->ClStream, start ? TRUE : FALSE);
+    return SOF_OK;
+}
+
+static void HalClCleanup(void *c)
+{
+    POSOF_CONTEXT ctx = (POSOF_CONTEXT)c;
+    if (ctx->ClStream) {
+        if (ctx->Bus.DSPDisableSPIB)
+            ctx->Bus.DSPDisableSPIB(ctx->Bus.Context, ctx->ClStream);
+        ctx->Bus.CleanupDSP(ctx->Bus.Context, ctx->ClStream);
+        NTSTATUS status = ctx->Bus.FreeStream(ctx->Bus.Context, ctx->ClStream);
+        if (!NT_SUCCESS(status))
+            Logf(ctx, "cl: FreeStream failed %08x", status);
+        ctx->ClStream = NULL;
+    }
+    if (ctx->ClBuffer) {
+        MmFreeContiguousMemory(ctx->ClBuffer);
+        ctx->ClBuffer = NULL;
+        ctx->ClSize = 0;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Firmware file
+// ---------------------------------------------------------------------------
+
+static NTSTATUS LoadFile(POSOF_CONTEXT ctx, PCWSTR name, PVOID *data, ULONG *size)
+{
+    WCHAR path[260];
+    RtlStringCbCopyW(path, sizeof(path), OSOF_FW_DIR);
+    RtlStringCbCatW(path, sizeof(path), name);
+
+    UNICODE_STRING us;
+    RtlInitUnicodeString(&us, path);
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, &us, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+
+    HANDLE h;
+    IO_STATUS_BLOCK iosb;
+    NTSTATUS status = ZwCreateFile(&h, GENERIC_READ | SYNCHRONIZE, &oa, &iosb, NULL, FILE_ATTRIBUTE_NORMAL,
+                                   FILE_SHARE_READ, FILE_OPEN,
+                                   FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
+    if (!NT_SUCCESS(status)) {
+        Logf(ctx, "cannot open %ws: %08x", path, status);
+        return status;
+    }
+
+    FILE_STANDARD_INFORMATION info;
+    status = ZwQueryInformationFile(h, &iosb, &info, sizeof(info), FileStandardInformation);
+    if (!NT_SUCCESS(status) || info.EndOfFile.QuadPart <= 0 || info.EndOfFile.QuadPart > 8 * 1024 * 1024) {
+        Logf(ctx, "bad size for %ws: %08x", path, status);
+        ZwClose(h);
+        return NT_SUCCESS(status) ? STATUS_INVALID_IMAGE_FORMAT : status;
+    }
+
+    ULONG len = (ULONG)info.EndOfFile.QuadPart;
+    PVOID buf = ExAllocatePool2(POOL_FLAG_PAGED, len, OSOF_POOL_TAG);
+    if (!buf) {
+        ZwClose(h);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    LARGE_INTEGER offset;
+    offset.QuadPart = 0;
+    status = ZwReadFile(h, NULL, NULL, NULL, &iosb, buf, len, &offset, NULL);
+    ZwClose(h);
+    if (!NT_SUCCESS(status) || iosb.Information != len) {
+        Logf(ctx, "read of %ws failed: %08x", path, status);
+        ExFreePoolWithTag(buf, OSOF_POOL_TAG);
+        return NT_SUCCESS(status) ? STATUS_END_OF_FILE : status;
+    }
+    *data = buf;
+    *size = len;
+    return STATUS_SUCCESS;
+}
+
+// ---------------------------------------------------------------------------
+// Start / stop
+// ---------------------------------------------------------------------------
+
+static void SetGprocen(POSOF_CONTEXT ctx, BOOLEAN enable)
+{
+    if (!ctx->Ppcap)
+        return;
+    volatile ULONG *ppctl = (volatile ULONG *)(ctx->Ppcap + ADSP_PP_PPCTL);
+    ULONG v = READ_REGISTER_ULONG(ppctl);
+    if (enable)
+        v |= ADSP_PPCTL_GPROCEN;
+    else
+        v &= ~(ADSP_PPCTL_GPROCEN | ADSP_PPCTL_PIE);
+    WRITE_REGISTER_ULONG(ppctl, v);
+    ctx->GprocEnabled = enable;
+}
+
+static NTSTATUS BootDsp(POSOF_CONTEXT ctx)
+{
+    NTSTATUS status = QueryBusInterface(ctx);
+    if (!NT_SUCCESS(status)) {
+        Logf(ctx, "ADSP bus interface not available (%08x). Is sklhdaudbus installed?", status);
+        return status;
+    }
+    ctx->HaveBus = TRUE;
+    Logf(ctx, "bus interface v%u, controller dev id %04x", ctx->Bus.Version, ctx->Bus.CtlrDevId);
+
+    BUS_INTERFACE_STANDARD pciCfg;
+    RtlZeroMemory(&pciCfg, sizeof(pciCfg));
+    PVOID ppcap = NULL;
+    status = ctx->Bus.GetResources(ctx->Bus.Context, &ctx->HdaBar, &ctx->AdspBar, &ppcap, &ctx->Nhlt, &pciCfg);
+    if (!NT_SUCCESS(status) || !ctx->AdspBar.Base.Base || !ppcap) {
+        Logf(ctx, "GetResources failed %08x (adsp bar %p, ppcap %p)", status, ctx->AdspBar.Base.Base, ppcap);
+        return NT_SUCCESS(status) ? STATUS_DEVICE_CONFIGURATION_ERROR : status;
+    }
+    ctx->Ppcap = (PUCHAR)ppcap;
+    Logf(ctx, "HDA BAR len %x, ADSP BAR len %x", ctx->HdaBar.Len, ctx->AdspBar.Len);
+    if (ctx->AdspBar.Len == 0) {
+        // GLK's ADSP BAR is 1 MB; the bus may not record the length
+        ctx->AdspBar.Len = 0x100000;
+        Logf(ctx, "ADSP BAR length unknown, assuming %x", ctx->AdspBar.Len);
+    }
+
+    if (ctx->Nhlt.nhlt && ctx->Nhlt.nhltSz >= 4) {
+        const UINT32 magic = *(const UINT32 *)ctx->Nhlt.nhlt;
+        if (magic == ADSP_SOFTPLG_MAGIC && ctx->Nhlt.nhltSz >= sizeof(ADSP_SOF_TPLG)) {
+            PADSP_SOF_TPLG t = (PADSP_SOF_TPLG)ctx->Nhlt.nhlt;
+            char spk[33], hp[33], dmic[33];
+            RtlCopyMemory(spk, t->speaker_tplg, 32);
+            RtlCopyMemory(hp, t->hp_tplg, 32);
+            RtlCopyMemory(dmic, t->dmic_tplg, 32);
+            spk[32] = hp[32] = dmic[32] = '\0';
+            Logf(ctx, "ACPI SOF topology hints: speaker '%s' hp '%s' dmic '%s'", spk, hp, dmic);
+        } else {
+            Logf(ctx, "ACPI NHLT present, %u bytes, magic %08x", (ULONG)ctx->Nhlt.nhltSz, magic);
+        }
+    } else {
+        Logf(ctx, "no NHLT / topology hints from ACPI");
+    }
+
+    status = ctx->Bus.SetDSPPowerState(ctx->Bus.Context, PowerDeviceD0);
+    if (!NT_SUCCESS(status)) {
+        Logf(ctx, "SetDSPPowerState(D0) failed %08x", status);
+        return status;
+    }
+    ctx->PoweredD0 = TRUE;
+
+    SetGprocen(ctx, TRUE);
+
+    PVOID fw = NULL;
+    ULONG fwSize = 0;
+    status = LoadFile(ctx, L"sof-glk.ri", &fw, &fwSize);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    struct sof_hal hal;
+    RtlZeroMemory(&hal, sizeof(hal));
+    hal.ctx = ctx;
+    hal.read32 = HalRead32;
+    hal.write32 = HalWrite32;
+    hal.delay_us = HalDelayUs;
+    hal.log = HalLog;
+    hal.cl_prepare = HalClPrepare;
+    hal.cl_trigger = HalClTrigger;
+    hal.cl_cleanup = HalClCleanup;
+    sof_dsp_init(&ctx->Dsp, &hal);
+
+    Logf(ctx, "pre-boot: adspcs %08x ppctl %08x rom_status %08x", HalRead32(ctx, CAVS_REG_ADSPCS),
+         READ_REGISTER_ULONG((volatile ULONG *)(ctx->Ppcap + ADSP_PP_PPCTL)),
+         HalRead32(ctx, CAVS_SRAM_REG_ROM_STATUS));
+
+    int ret = sof_dsp_boot(&ctx->Dsp, fw, fwSize);
+    ExFreePoolWithTag(fw, OSOF_POOL_TAG);
+
+    if (ret != SOF_OK) {
+        Logf(ctx, "SOF boot failed: %d at stage %s", ret, sof_stage_name(ctx->Dsp.stage));
+        return STATUS_DEVICE_NOT_READY;
+    }
+    return STATUS_SUCCESS;
+}
+
+static void StopDsp(POSOF_CONTEXT ctx)
+{
+    if (!ctx->HaveBus)
+        return;
+    if (ctx->Dsp.hal.read32)
+        sof_dsp_power_down(&ctx->Dsp);
+    HalClCleanup(ctx);
+    if (ctx->GprocEnabled)
+        SetGprocen(ctx, FALSE);
+    if (ctx->PoweredD0) {
+        ctx->Bus.SetDSPPowerState(ctx->Bus.Context, PowerDeviceD3);
+        ctx->PoweredD0 = FALSE;
+    }
+    if (ctx->Bus.InterfaceDereference)
+        ctx->Bus.InterfaceDereference(ctx->Bus.Context);
+    ctx->HaveBus = FALSE;
+}
+
+static NTSTATUS StartDevice(PDEVICE_OBJECT DeviceObject, PIRP Irp, PRESOURCELIST ResourceList)
+{
+    UNREFERENCED_PARAMETER(Irp);
+    UNREFERENCED_PARAMETER(ResourceList);
+    PAGED_CODE();
+
+    POSOF_CONTEXT ctx = GetContext(DeviceObject);
+    ctx->LogLen = 0;
+    Logf(ctx, "OpenSOF Audio starting (built " __DATE__ " " __TIME__ ")");
+
+    NTSTATUS bootStatus = BootDsp(ctx);
+    WriteDiagnostics(ctx, bootStatus);
+
+    if (!NT_SUCCESS(bootStatus)) {
+        // Keep the device started so the diagnostics can be read and the
+        // driver can be updated without a reboot. Release the hardware.
+        StopDsp(ctx);
+    }
+    return STATUS_SUCCESS;
+}
+
+// ---------------------------------------------------------------------------
+// Driver entry / PnP
+// ---------------------------------------------------------------------------
+
+static DRIVER_ADD_DEVICE AddDevice;
+static DRIVER_DISPATCH PnpHandler;
+static DRIVER_UNLOAD DriverUnload;
+static PDRIVER_UNLOAD g_PortclsUnload;
+
+static NTSTATUS AddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT PhysicalDeviceObject)
+{
+    PAGED_CODE();
+    NTSTATUS status = PcAddAdapterDevice(DriverObject, PhysicalDeviceObject, (PCPFNSTARTDEVICE)StartDevice,
+                                         1, PORT_CLASS_DEVICE_EXTENSION_SIZE + sizeof(OSOF_CONTEXT));
+    if (!NT_SUCCESS(status))
+        return status;
+
+    // PcAddAdapterDevice attaches the new FDO to the top of the PDO's stack
+    PDEVICE_OBJECT fdo = PhysicalDeviceObject->AttachedDevice;
+    while (fdo && fdo->DriverObject != DriverObject)
+        fdo = fdo->AttachedDevice;
+    if (!fdo)
+        return STATUS_UNSUCCESSFUL;
+
+    POSOF_CONTEXT ctx = GetContext(fdo);
+    RtlZeroMemory(ctx, sizeof(*ctx));
+    ctx->Pdo = PhysicalDeviceObject;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS PnpHandler(PDEVICE_OBJECT DeviceObject, PIRP Irp)
+{
+    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
+    switch (sl->MinorFunction) {
+    case IRP_MN_STOP_DEVICE:
+    case IRP_MN_SURPRISE_REMOVAL:
+    case IRP_MN_REMOVE_DEVICE:
+        StopDsp(GetContext(DeviceObject));
+        break;
+    default:
+        break;
+    }
+    return PcDispatchIrp(DeviceObject, Irp);
+}
+
+static void DriverUnload(PDRIVER_OBJECT DriverObject)
+{
+    if (g_PortclsUnload)
+        g_PortclsUnload(DriverObject);
+}
+
+extern "C" DRIVER_INITIALIZE DriverEntry;
+
+extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
+{
+    NTSTATUS status = PcInitializeAdapterDriver(DriverObject, RegistryPath, (PDRIVER_ADD_DEVICE)AddDevice);
+    if (!NT_SUCCESS(status))
+        return status;
+    DriverObject->MajorFunction[IRP_MJ_PNP] = PnpHandler;
+    g_PortclsUnload = DriverObject->DriverUnload;
+    DriverObject->DriverUnload = DriverUnload;
+    DbgPrintEx(DPFLTR_IHVAUDIO_ID, DPFLTR_ERROR_LEVEL, "opensof: driver loaded\n");
+    return STATUS_SUCCESS;
+}

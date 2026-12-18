@@ -1,0 +1,79 @@
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run host tests
+        run: make -C tests
+
+  windows-driver:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: microsoft/setup-msbuild@v2
+
+      - name: Show installed WDK
+        shell: pwsh
+        run: |
+          Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -ErrorAction SilentlyContinue | Select-Object Name
+          Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\Include" -ErrorAction SilentlyContinue | Select-Object Name
+
+      - name: Build driver
+        run: msbuild driver\opensofaudio.vcxproj /p:Configuration=Release /p:Platform=x64 /m /v:minimal
+
+      - name: Package and test-sign
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $kits = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
+          $ver = (Get-ChildItem $kits -Directory | Where-Object { Test-Path "$($_.FullName)\x64\signtool.exe" } | Sort-Object Name -Descending | Select-Object -First 1).Name
+          $bin = "$kits\$ver\x64"
+          $x86 = "$kits\$ver\x86"
+          Write-Host "Using WDK tools from $bin"
+
+          $pkg = "package\opensofaudio"
+          New-Item -ItemType Directory -Force $pkg | Out-Null
+          Copy-Item build\Release\opensofaudio.sys $pkg\
+          Copy-Item build\Release\opensofaudio.pdb $pkg\ -ErrorAction SilentlyContinue
+          Copy-Item driver\opensofaudio.inf $pkg\
+          Copy-Item firmware\intel\sof\community\sof-glk.ri $pkg\
+          Copy-Item firmware\intel\sof-tplg\sof-glk-da7219.tplg $pkg\
+          Copy-Item firmware\LICENCE.Intel $pkg\
+          Copy-Item LICENSE $pkg\
+          Copy-Item scripts\install.ps1 package\
+          Copy-Item scripts\diag.ps1 package\
+          Copy-Item scripts\uninstall.ps1 package\
+
+          $version = "0.1.${{ github.run_number }}.0"
+          & "$bin\stampinf.exe" -f "$pkg\opensofaudio.inf" -d '*' -a amd64 -v $version
+          if ($LASTEXITCODE) { throw "stampinf failed" }
+
+          # throwaway self-signed test certificate (users must enable test signing)
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=OpenSOF Audio Test Signing" `
+            -CertStoreLocation Cert:\CurrentUser\My -NotAfter (Get-Date).AddYears(5)
+          Export-Certificate -Cert $cert -FilePath package\OpenSOF-TestCert.cer | Out-Null
+
+          & "$bin\signtool.exe" sign /fd SHA256 /sha1 $cert.Thumbprint "$pkg\opensofaudio.sys"
+          if ($LASTEXITCODE) { throw "signtool (sys) failed" }
+
+          $inf2cat = if (Test-Path "$x86\Inf2Cat.exe") { "$x86\Inf2Cat.exe" } else { "$bin\Inf2Cat.exe" }
+          & $inf2cat /driver:$pkg /os:10_X64
+          if ($LASTEXITCODE) { throw "Inf2Cat failed" }
+
+          & "$bin\signtool.exe" sign /fd SHA256 /sha1 $cert.Thumbprint "$pkg\opensofaudio.cat"
+          if ($LASTEXITCODE) { throw "signtool (cat) failed" }
+
+          Get-ChildItem -Recurse package | Select-Object FullName, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: opensofaudio-${{ github.run_number }}
+          path: package
