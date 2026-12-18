@@ -1,0 +1,103 @@
+# Target board: Dell Chromebook 3100 2-in-1 ("fleex")
+
+Scope: **SOF only.** First and only target for now. Research only (2026-12-18).
+
+## Platform
+
+| Item | Value | Source |
+|---|---|---|
+| Board | `fleex`, Octopus baseboard, convertible (`SYSTEM_TYPE_CONVERTIBLE`) | coreboot `src/mainboard/google/octopus/Kconfig` |
+| SoC | Intel Gemini Lake (Goldmont Plus), cAVS 1.5 DSP | coreboot Kconfig `SOC_INTEL_GEMINILAKE` |
+| HDA controller | `PCI\VEN_8086&DEV_3198` | `sklhdaudbus.inf` lists it: "Intel Gemini Lake" |
+| DSP child we bind to | `CSAUDIO\ADSP&CTLR_VEN_8086&CTLR_DEV_3198` | `sklhdaudbus/buspdo.cpp` format string |
+
+## Audio hardware on the board
+
+The coreboot devicetree declares **three possible headset codecs** on I2C5,
+probably chosen per SKU (SSFC). All three share IRQ `GPIO_137` (HP_INT_ODL) and
+reset `GPIO_144`:
+
+| Codec | I2C addr | ACPI HID | Linux SOF topology | Open Windows codec driver |
+|---|---|---|---|---|
+| Cirrus CS42L42 | 0x48 | `10134242` | `sof-glk-cs42l42.tplg` | `coolstar/cs42l42` (`ACPI\10134242`). README says "**Tested on Dell Chromebook 3100**" |
+| Dialog DA7219 | 0x1a | `DLGS7219` | `sof-glk-da7219.tplg` | `coolstar/da7219` (`ACPI\DLGS7219`) |
+| Realtek RT5682 | 0x1a | `10EC5682` | `sof-glk-rt5682.tplg` | `coolstar/rt5682` (`ACPI\10EC5682`) |
+
+**Most likely: CS42L42.** Confirm on the device (see checklist below).
+
+Speaker amp: **MAX98357A**, ACPI HID `MX98357A`, `sdmode_gpio` = `GPIO_91`
+(active high), `sdmode_delay` = 5 (baseboard devicetree). Open driver:
+`coolstar/max98357a`. It's a dumb I2S amp with no I2C, just the SD_MODE pin.
+
+DMIC: 2-channel, 16-bit (coreboot `NHLT_DMIC_2CH_16B`), on the PCH DMIC
+interface, so the codec isn't involved.
+
+## Linux SOF config for GLK (what we're porting)
+
+- PCI descriptor `glk_desc` is in `sound/soc/sof/intel/pci-apl.c` (there's no
+  `pci-glk.c`):
+  - **IPC3 is the default** (IPC4 is supported too, but only with Intel's closed
+    `dsp_basefw.bin`, so we skip it).
+  - fw `intel/sof/sof-glk.ri`, topologies in `intel/sof-tplg/`.
+- **Firmware key: community.** `sof-pci-dev.c` sets the `community` postfix for
+  DMI "Google" machines unless `soc_intel_is_apl()`. That matches only
+  `INTEL_ATOM_GOLDMONT`, and GLK is Goldmont **Plus**, so fleex loads
+  `intel/sof/community/sof-glk.ri`.
+  (Still to verify: that the file exists in the sof-bin release we pick.)
+- Chip info is `apl_chip_info` (shared with APL):
+  - `cores_num = 2`, `init_core_mask = 1`, `host_managed_cores_mask = 0x3`
+  - IPC regs (ADSP BAR): `HIPCI` 0x48 (busy = bit31), `HIPCIE` 0x4C
+    (done = bit30), `HIPCCTL` 0x50
+  - ROM status at mailbox `0x80000` (SRAM window 0), `rom_init_timeout = 150`
+  - `APL_SSP_COUNT = 6`, `APL_SSP_BASE_OFFSET = 0x2000`
+  - quirk `SOF_INTEL_PROCEN_FMT_QUIRK`
+  - `cl_init = cl_dsp_init`, boot through `hda_dsp_cl_boot_firmware`
+    (code loader over a host DMA stream)
+- Timeouts (hda.h): basefw 3 s, init 500 ms, reset 50 ms, core power up/down 50.
+- Machine links (`sof_da7219.c` for DA7219: codec on **SSP2**, amp on **SSP1**,
+  DMIC01, iDisp HDMI). For CS42L42 on GLK (`glk_cs4242_mx98357a` →
+  `sof_cs42l42.c`), the SSP indices still need to be read from that file and the
+  topology. Expect the same layout (SSP2 codec / SSP1 amp). The topology file is
+  what actually defines it, and we parse it.
+- MCLK, BCLK, format and TDM settings come from the topology DAI config, which we
+  read at runtime.
+
+## What our driver does on this board (boot → sound)
+
+1. INF matches `CSAUDIO\ADSP&CTLR_VEN_8086&CTLR_DEV_3198`. Query
+   `GUID_ADSP_BUS_INTERFACE`, then `GetResources` returns BAR0 (HDA) and BAR4 (DSP).
+2. Port `cl_dsp_init` + `hda_dsp_cl_boot_firmware`: power up core 0,
+   ROM init IPC, code-loader stream (`GetRenderStream` → `PrepareDSP` →
+   `TriggerDSP`) carrying `community/sof-glk.ri`, then wait for FW_READY.
+3. IPC3 port: `hda-ipc.c` + `ipc3.c` (mailbox in SRAM windows).
+4. Load `sof-glk-cs42l42.tplg` (or whichever codec the board has), set up
+   pipelines on SSP1 (amp), SSP2 (headset), and DMIC.
+5. WaveRT endpoints: Speakers (SSP1), Headphones (SSP2 playback), Headset Mic
+   (SSP2 capture), Internal Mic (DMIC). Send `CsAudioArg` Register/Start/Stop to the
+   codec drivers.
+
+## Device checklist (do this on the Chromebook before building)
+
+- [ ] Confirm the model in MrChromebox's firmware utility: board name should show `FLEEX`
+- [ ] Device Manager → View → Devices by connection, or just look under
+      "Other devices" / "System devices":
+  - [ ] the HDA controller is `PCI\VEN_8086&DEV_3198`
+  - [ ] which codec ACPI ID is present: `ACPI\10134242`, `ACPI\DLGS7219` or `ACPI\10EC5682`
+  - [ ] `ACPI\MX98357A` is present
+- [ ] Install CoolStar's **free** open drivers: `sklhdaudbus`, plus the codec driver
+      and `max98357a`. Then check that an "Intel Audio DSP" device appears with ID
+      `CSAUDIO\ADSP&CTLR_VEN_8086&CTLR_DEV_3198` (it'll show a missing driver, which is expected)
+- [ ] Back up first, then turn on test signing: `bcdedit /set testsigning on`
+      (needs Secure Boot off in the UEFI setup)
+- [ ] Optional: a USB-Ethernet adapter for KDNET kernel debugging
+
+## Open questions for build day
+
+- `sklhdaudbus` `fdo.cpp`: where the ADSP IRQ callback fires, and whether the bus
+  handles the PPCAP/DSP power-up side (CPA/SPA) or leaves it all to us.
+- Does `sklhdaudbus`'s `sof-tplg.cpp` already pull a topology from somewhere
+  (ACPI/coreboot)? `GetResources` returns a `sofTplg` blob when there's no NHLT.
+- Exact SSP / MCLK for CS42L42 on GLK (`sof_cs42l42.c` + the tplg).
+- Is `intel/sof/community/sof-glk.ri` in the current sof-bin release?
+- How does the cs42l42 driver handle `CSAudioEndpoint*` messages on GLK (it may
+  only expect CoolStar's platform enum)?

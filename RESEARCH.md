@@ -2,6 +2,9 @@
 
 Status: research only (2026-12-18). Building and testing start next session.
 
+**Scope: Intel SOF only.** No AVS, no AMD. First target board is the Dell
+Chromebook 3100 2-in-1 (`fleex`, Gemini Lake). See [docs/fleex.md](docs/fleex.md).
+
 ## TL;DR
 
 - Most of CoolStar's Chromebook Windows audio stack is already **open source**:
@@ -169,7 +172,7 @@ safer bet because the CoolStar ecosystem and most references use it.
 4. Speaker playback (SimpleAudioSample-based WaveRT render) on one board.
 5. Headphone + jack switch, DMIC capture, headset mic.
 6. Sleep/resume, more boards and topologies, installer.
-7. Later: AMD SOF (Cezanne/Mendocino, `sound/soc/sof/amd/`, needs its own bus
+7. Out of scope (for now): AMD SOF (Cezanne/Mendocino, `sound/soc/sof/amd/`, needs its own bus
    and ACP driver) and AVS (Skylake to Amber Lake, which uses Intel's closed
    cAVS firmware and the Linux `avs` driver; separate project).
 
