@@ -104,3 +104,14 @@ interface, so the codec isn't involved.
 - Is `intel/sof/community/sof-glk.ri` in the current sof-bin release?
 - How does the cs42l42 driver handle `CSAudioEndpoint*` messages on GLK (it may
   only expect CoolStar's platform enum)?
+
+## Hardware test log
+
+- **2026-12-18, build 2:** ROM init OK and firmware download OK (`fw_entered`).
+  FW_READY arrived (SOF 2.2.0, ABI 3.22.1), but boot stopped because this
+  firmware doesn't repeat its memory windows in the mailbox.
+- **2026-12-18, build 4:** windows are now read from the .ri extended manifest,
+  and the DSP **booted**. Mailboxes: dsp->host `0x81000` (+0x1000),
+  host->dsp `0xa0000` (+0x2000), stream `0xc1000`. IPC ping (PM_CTX_SIZE) OK.
+  Also seen: ACPI NHLT present (3684 bytes); before boot, ADSPCS = `0x303` and
+  PPCTL = `0x40000000`.

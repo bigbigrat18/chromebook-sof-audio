@@ -5,15 +5,16 @@ built on [Sound Open Firmware](https://github.com/thesofproject/sof).
 It's meant to replace the paid SOF driver in CoolStar's stack. It works
 alongside CoolStar's **free, open-source** bus and codec drivers.
 
-> ⚠️ Early development. Right now the driver only boots the DSP firmware and
-> reports what happened. **There's no sound yet.**
+> ⚠️ Early development. The driver boots SOF on real hardware and talks to it
+> over IPC. **There's no sound yet.**
 
 ## Status
 
 | Milestone | State |
 |---|---|
-| Bind to the DSP device from `sklhdaudbus` | written, untested on hardware |
-| Boot SOF firmware (ROM init → code loader → FW_READY) | written, passes simulator tests |
+| Bind to the DSP device from `sklhdaudbus` | ✅ works on fleex |
+| Boot SOF firmware (ROM init → code loader → FW_READY) | ✅ works on fleex (SOF 2.2.0, ABI 3.22.1) |
+| IPC3 round trip (host → DSP → host) | ✅ works on fleex |
 | Topology parse + pipeline setup over IPC3 | todo |
 | Speaker playback (WaveRT) | todo |
 | Headphones / jack, DMIC, headset mic | todo |
