@@ -413,7 +413,7 @@ static NTSTATUS InstallSubdevice(PDEVICE_OBJECT DeviceObject, PIRP Irp, PRESOURC
         return status;
     status = port->Init(DeviceObject, Irp, Miniport, NULL, ResourceList);
     if (NT_SUCCESS(status))
-        status = PcRegisterSubdevice(DeviceObject, Name, port);
+        status = PcRegisterSubdevice(DeviceObject, (PWSTR)Name, port);
     if (!NT_SUCCESS(status)) {
         port->Release();
         return status;
