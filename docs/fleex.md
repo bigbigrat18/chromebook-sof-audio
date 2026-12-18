@@ -124,6 +124,10 @@ interface, so the codec isn't involved.
   1.5 s) was heard from the speakers. HDA host stream tag 1, PCM_PARAMS /
   TRIG_START / TRIG_STOP / PCM_FREE all returned 0, host DMA position moving,
   and the MAX98357A was switched on through the CsAudio callback.
+- **2026-12-18, build 13: Windows audio works! 🎉** The "Speakers" WaveRT
+  endpoint (48 kHz / 16-bit / stereo) shows up in Sound settings and plays
+  normally from apps. Known issue: sleep/resume bluescreens (no power
+  management yet), seen on build 8.
 
 ## Speaker pipeline (from `sof-glk-da7219.tplg`)
 

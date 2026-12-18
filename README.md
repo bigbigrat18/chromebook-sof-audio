@@ -18,9 +18,9 @@ alongside CoolStar's **free, open-source** bus and codec drivers.
 | Topology parse (`sof-glk-da7219.tplg`) | ✅ works on fleex |
 | Speaker pipeline setup over IPC3 (PCM 0 → SSP1) | ✅ works on fleex (all 12 IPCs accepted) |
 | Speaker sound (driver-internal test tone) | ✅ heard on fleex |
-| Speaker playback from Windows (WaveRT) | todo |
+| Speaker playback from Windows (WaveRT) | ✅ works on fleex (48 kHz / 16-bit / stereo) |
 | Headphones / jack, DMIC, headset mic | todo |
-| Sleep / resume | todo |
+| Sleep / resume | todo (currently bluescreens, don't sleep) |
 
 First target board: **Dell Chromebook 3100 2-in-1 (`fleex`, Gemini Lake)**
 with DA7219 + MAX98357A. See [docs/fleex.md](docs/fleex.md) and
