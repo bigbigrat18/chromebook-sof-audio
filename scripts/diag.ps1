@@ -50,6 +50,11 @@ foreach ($d in $devs) {
         $txt = switch ($s) { 0 { 'OK' } 1 { 'not run' } default { "failed ($s) - $($p.OpenSofSpeakerPipeFailed)" } }
         Write-Host ("Speaker pipe: {0} ({1} IPCs)" -f $txt, $p.OpenSofSpeakerPipeMsgs)
     }
+    if ($null -ne $p.OpenSofBeep) {
+        $b = Get-Signed $p.OpenSofBeep
+        $txt = switch ($b) { 0 { 'played (did you hear it?)' } 1 { 'not run' } default { "failed ($b)" } }
+        Write-Host ("Boot beep  : {0}" -f $txt)
+    }
     Write-Host ""
     Write-Host "--- boot log ---"
     $p.OpenSofBootLog | ForEach-Object { Write-Host $_ }

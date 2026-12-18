@@ -51,6 +51,9 @@ typedef struct _OSOF_CONTEXT {
     LONG TplgStatus;          // 1 = not run
     struct sof_pipe SpkPipe;
     LONG SpkPipeStatus;       // 1 = not run
+    LONG BeepStatus;          // 1 = not run
+    ULONG BeepPosFirst;       // DMA position samples during the beep
+    ULONG BeepPosLast;
 
     // boot log, NUL separated lines (REG_MULTI_SZ is built from it)
     char Log[OSOF_LOG_SIZE];
@@ -132,6 +135,7 @@ static void WriteDiagnostics(POSOF_CONTEXT ctx, NTSTATUS bootStatus)
     RegSetDword(key, L"OpenSofTplgStatus", (ULONG)ctx->TplgStatus);
     RegSetDword(key, L"OpenSofSpeakerPipe", (ULONG)ctx->SpkPipeStatus);
     RegSetDword(key, L"OpenSofSpeakerPipeMsgs", ctx->SpkPipe.msgs_sent);
+    RegSetDword(key, L"OpenSofBeep", (ULONG)ctx->BeepStatus);
     if (ctx->Tplg && ctx->TplgStatus == SOF_OK) {
         RtlStringCbPrintfA(tmp, sizeof(tmp), "%u widgets, %u routes, %u pcms, %u links",
                            ctx->Tplg->num_widgets, ctx->Tplg->num_routes, ctx->Tplg->num_pcms,
@@ -437,6 +441,10 @@ static const char *IpcName(uint32_t cmd)
     case SOF_IPC_GLB_TPLG_MSG | SOF_IPC_TPLG_BUFFER_NEW: return "BUFFER_NEW";
     case SOF_IPC_GLB_TPLG_MSG | SOF_IPC_TPLG_BUFFER_FREE: return "BUFFER_FREE";
     case SOF_IPC_GLB_DAI_MSG | SOF_IPC_DAI_CONFIG: return "DAI_CONFIG";
+    case SOF_IPC_GLB_STREAM_MSG | SOF_IPC_STREAM_PCM_PARAMS: return "PCM_PARAMS";
+    case SOF_IPC_GLB_STREAM_MSG | SOF_IPC_STREAM_PCM_FREE: return "PCM_FREE";
+    case SOF_IPC_GLB_STREAM_MSG | SOF_IPC_STREAM_TRIG_START: return "TRIG_START";
+    case SOF_IPC_GLB_STREAM_MSG | SOF_IPC_STREAM_TRIG_STOP: return "TRIG_STOP";
     default: return "?";
     }
 }
@@ -454,6 +462,8 @@ static int PipeSend(void *c, const void *msg, uint32_t size)
     Logf(ctx, "  %s (%08x) size %u id %u -> %d", IpcName(h.cmd), h.cmd, size, id, ret);
     return ret;
 }
+
+static void PlayBootBeep(POSOF_CONTEXT ctx);
 
 static void SetUpSpeakerPipeline(POSOF_CONTEXT ctx)
 {
@@ -490,10 +500,210 @@ static void SetUpSpeakerPipeline(POSOF_CONTEXT ctx)
              ctx->SpkPipe.pipeline_id, ctx->SpkPipe.host_comp_id, ctx->SpkPipe.dai_index,
              ctx->SpkPipe.dai_config.format, ssp->fsync_rate, ssp->tdm_slots, ssp->tdm_slot_width,
              ssp->bclk_rate);
+        PlayBootBeep(ctx);
     } else {
         Logf(ctx, "speaker pipeline failed: %d (cmd %08x at %s)", ctx->SpkPipeStatus,
              ctx->SpkPipe.failed_cmd, ctx->SpkPipe.failed_name);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Boot beep: proves the whole speaker path (host DMA -> DSP -> SSP1 -> amp)
+// without a Windows endpoint. 1 kHz, -12 dBFS, ~1.5 s, s16 stereo 48 kHz.
+// ---------------------------------------------------------------------------
+
+// CoolStar codec/amp drivers listen on this callback (see max98357a)
+typedef enum { CsEpDSP, CsEpSpeaker, CsEpHeadphone, CsEpMicArray, CsEpMicJack } CS_EP_TYPE;
+typedef enum { CsEpRegister, CsEpStart, CsEpStop, CsEpOverrideFormat } CS_EP_REQUEST;
+typedef struct {
+    UINT32 argSz;
+    CS_EP_TYPE endpointType;
+    CS_EP_REQUEST endpointRequest;
+    union {
+        struct {
+            UINT16 channels, frequency, bitsPerSample, validBitsPerSample;
+            BOOL force32BitOutputContainer;
+        } formatOverride;
+    };
+} CS_AUDIO_ARG;
+
+static void CsAudioNotify(POSOF_CONTEXT ctx, CS_EP_TYPE type, CS_EP_REQUEST req)
+{
+    UNICODE_STRING name;
+    OBJECT_ATTRIBUTES attr;
+    PCALLBACK_OBJECT cb = NULL;
+    RtlInitUnicodeString(&name, L"\\CallBack\\CsAudioCallbackAPI");
+    InitializeObjectAttributes(&attr, &name, OBJ_KERNEL_HANDLE | OBJ_OPENIF | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    NTSTATUS status = ExCreateCallback(&cb, &attr, TRUE, TRUE);
+    if (!NT_SUCCESS(status)) {
+        Logf(ctx, "CsAudio callback unavailable: %08x", status);
+        return;
+    }
+    CS_AUDIO_ARG arg;
+    RtlZeroMemory(&arg, sizeof(arg));
+    arg.argSz = sizeof(arg);
+    arg.endpointType = type;
+    arg.endpointRequest = req;
+    ExNotifyCallback(cb, &arg, NULL);
+    ObDereferenceObject(cb);
+}
+
+static void SleepMs(ULONG ms)
+{
+    LARGE_INTEGER t;
+    t.QuadPart = -10000LL * ms;
+    KeDelayExecutionThread(KernelMode, FALSE, &t);
+}
+
+static int StreamIpc(POSOF_CONTEXT ctx, uint32_t cmd, uint32_t comp_id)
+{
+    struct sof_ipc_stream m;
+    m.hdr.size = sizeof(m);
+    m.hdr.cmd = SOF_IPC_GLB_STREAM_MSG | cmd;
+    m.comp_id = comp_id;
+    return PipeSend(ctx, &m, sizeof(m));
+}
+
+// one 1 kHz cycle is 48 frames; a quarter-wave table keeps us off floating point
+static const SHORT g_QuarterSine[13] = {0, 1069, 2120, 3135, 4096, 4987, 5793,
+                                        6502, 7094, 7568, 7913, 8122, 8192};
+
+static SHORT Sine48(ULONG i)
+{
+    i %= 48;
+    if (i <= 12) return g_QuarterSine[i];
+    if (i <= 24) return g_QuarterSine[24 - i];
+    if (i <= 36) return (SHORT)-g_QuarterSine[i - 24];
+    return (SHORT)-g_QuarterSine[48 - i];
+}
+
+static void PlayBootBeep(POSOF_CONTEXT ctx)
+{
+    const ULONG frames = 4800;              // 100 ms, a whole number of cycles
+    const ULONG size = frames * 4;           // s16 stereo
+    const ULONG period = size / 2;
+    HANDLE stream = NULL;
+    PVOID buf = NULL;
+    BOOLEAN params = FALSE, running = FALSE, amp = FALSE;
+    int ret = SOF_ERR_IO;
+    uint32_t host = ctx->SpkPipe.host_comp_id;
+
+    Logf(ctx, "boot beep: 1 kHz on PCM 0");
+    PHYSICAL_ADDRESS low, high, boundary;
+    low.QuadPart = 0;
+    high.QuadPart = 0xFFFFFFFF;
+    boundary.QuadPart = 0;
+    buf = MmAllocateContiguousMemorySpecifyCache(size, low, high, boundary, MmCached);
+    if (!buf) {
+        ret = SOF_ERR_NOMEM;
+        goto out;
+    }
+    {
+        SHORT *pcm = (SHORT *)buf;
+        for (ULONG i = 0; i < frames; i++)
+            pcm[2 * i] = pcm[2 * i + 1] = Sine48(i);
+    }
+
+    {
+        HDAUDIO_STREAM_FORMAT fmt;
+        RtlZeroMemory(&fmt, sizeof(fmt));
+        fmt.SampleRate = 48000;
+        fmt.ValidBitsPerSample = 16;
+        fmt.ContainerSize = 16;
+        fmt.NumberOfChannels = 2;
+        UINT8 tag = 0;
+        NTSTATUS status = ctx->Bus.GetRenderStream(ctx->Bus.Context, fmt, &stream, &tag);
+        if (!NT_SUCCESS(status)) {
+            Logf(ctx, "beep: GetRenderStream failed %08x", status);
+            stream = NULL;
+            goto out;
+        }
+        PADSP_BDL_ENTRY bdl = NULL;
+        status = ctx->Bus.PrepareDSP(ctx->Bus.Context, stream, size, 2, (PVOID *)&bdl);
+        if (!NT_SUCCESS(status) || !bdl) {
+            Logf(ctx, "beep: PrepareDSP failed %08x", status);
+            goto out;
+        }
+        PHYSICAL_ADDRESS pa = MmGetPhysicalAddress(buf);
+        for (ULONG b = 0; b < 2; b++) {
+            PHYSICAL_ADDRESS e;
+            e.QuadPart = pa.QuadPart + (LONGLONG)b * period;
+            bdl[b].lowAddr = e.LowPart;
+            bdl[b].highAddr = (UINT32)e.HighPart;
+            bdl[b].len = period;
+            bdl[b].ioc = 1;
+        }
+        KeMemoryBarrier();
+        Logf(ctx, "beep: host stream tag %u, buffer %u bytes", tag, size);
+
+        struct sof_ipc_pcm_params pp;
+        RtlZeroMemory(&pp, sizeof(pp));
+        pp.hdr.size = sizeof(pp);
+        pp.hdr.cmd = SOF_IPC_GLB_STREAM_MSG | SOF_IPC_STREAM_PCM_PARAMS;
+        pp.comp_id = host;
+        pp.params.hdr.size = sizeof(pp.params);
+        pp.params.buffer.pages = (size + PAGE_SIZE - 1) / PAGE_SIZE;
+        pp.params.buffer.size = size;
+        pp.params.direction = SOF_IPC_STREAM_PLAYBACK;
+        pp.params.frame_fmt = SOF_IPC_FRAME_S16_LE;
+        pp.params.buffer_fmt = SOF_IPC_BUFFER_INTERLEAVED;
+        pp.params.rate = 48000;
+        pp.params.stream_tag = tag;
+        pp.params.channels = 2;
+        pp.params.sample_valid_bytes = 2;
+        pp.params.sample_container_bytes = 2;
+        pp.params.host_period_bytes = period;
+        pp.params.no_stream_position = 1;
+        struct sof_ipc_pcm_params_reply rep;
+        RtlZeroMemory(&rep, sizeof(rep));
+        ret = sof_ipc3_tx(&ctx->Dsp, &pp, sizeof(pp), &rep, sizeof(rep), 100000);
+        Logf(ctx, "  PCM_PARAMS comp %u tag %u -> %d (reply comp %u posn_offset %x)", host, tag, ret,
+             rep.comp_id, rep.posn_offset);
+        if (ret < 0)
+            goto out;
+        params = TRUE;
+    }
+
+    CsAudioNotify(ctx, CsEpSpeaker, CsEpStart);
+    amp = TRUE;
+
+    // like Linux for playback: host DMA RUN first, then the firmware trigger
+    ctx->Bus.TriggerDSP(ctx->Bus.Context, stream, TRUE);
+    running = TRUE;
+    ret = StreamIpc(ctx, SOF_IPC_STREAM_TRIG_START, host);
+    if (ret < 0)
+        goto out;
+
+    for (ULONG t = 0; t < 15; t++) {
+        SleepMs(100);
+        sof_ipc3_poll_rx(&ctx->Dsp);
+        ULONG pos = ctx->Bus.StreamPosition ? ctx->Bus.StreamPosition(ctx->Bus.Context, stream) : 0;
+        if (t == 0)
+            ctx->BeepPosFirst = pos;
+        ctx->BeepPosLast = pos;
+        if (t % 5 == 0 || t == 14)
+            Logf(ctx, "  t=%u00ms dma pos %u", t + 1, pos);
+    }
+    ret = StreamIpc(ctx, SOF_IPC_STREAM_TRIG_STOP, host);
+
+out:
+    if (running)
+        ctx->Bus.TriggerDSP(ctx->Bus.Context, stream, FALSE);
+    if (amp)
+        CsAudioNotify(ctx, CsEpSpeaker, CsEpStop);
+    if (params) {
+        int r = StreamIpc(ctx, SOF_IPC_STREAM_PCM_FREE, host);
+        if (ret == SOF_OK)
+            ret = r;
+    }
+    if (stream) {
+        ctx->Bus.CleanupDSP(ctx->Bus.Context, stream);
+        ctx->Bus.FreeStream(ctx->Bus.Context, stream);
+    }
+    if (buf)
+        MmFreeContiguousMemory(buf);
+    ctx->BeepStatus = ret;
+    Logf(ctx, "boot beep done: %d", ret);
 }
 
 static void FreeTopology(POSOF_CONTEXT ctx)
@@ -636,8 +846,9 @@ static NTSTATUS StartDevice(PDEVICE_OBJECT DeviceObject, PIRP Irp, PRESOURCELIST
     ctx->IpcPing = OSOF_NOT_RUN;
     ctx->TplgStatus = OSOF_NOT_RUN;
     ctx->SpkPipeStatus = OSOF_NOT_RUN;
+    ctx->BeepStatus = OSOF_NOT_RUN;
     RtlZeroMemory(&ctx->SpkPipe, sizeof(ctx->SpkPipe));
-    Logf(ctx, "OpenSOF Audio starting (milestone 2: topology + speaker pipeline)");
+    Logf(ctx, "OpenSOF Audio starting (milestone 2b: speaker pipeline + boot beep)");
 
     NTSTATUS bootStatus = BootDsp(ctx);
     WriteDiagnostics(ctx, bootStatus);

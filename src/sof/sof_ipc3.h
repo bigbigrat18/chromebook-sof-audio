@@ -342,6 +342,57 @@ struct sof_ipc_dai_config {
     };
 } SOF_PACKED;
 
+// --- stream messages (stream.h) ---
+#define SOF_IPC_MAX_CHANNELS 8
+#define SOF_IPC_BUFFER_INTERLEAVED 0
+
+struct sof_ipc_host_buffer {
+    struct sof_ipc_hdr hdr;
+    uint32_t phy_addr;   // page table (unused with HDA host DMA)
+    uint32_t pages;
+    uint32_t size;
+    uint32_t reserved[3];
+} SOF_PACKED;
+
+struct sof_ipc_stream_params {
+    struct sof_ipc_hdr hdr;
+    struct sof_ipc_host_buffer buffer;
+    uint32_t direction;
+    uint32_t frame_fmt;
+    uint32_t buffer_fmt;
+    uint32_t rate;
+    uint16_t stream_tag;
+    uint16_t channels;
+    uint16_t sample_valid_bytes;
+    uint16_t sample_container_bytes;
+    uint32_t host_period_bytes;
+    uint16_t no_stream_position;
+    uint8_t cont_update_posn;
+    uint8_t reserved0;
+    int16_t ext_data_length;
+    uint8_t reserved[2];
+    uint16_t chmap[SOF_IPC_MAX_CHANNELS];
+} SOF_PACKED;
+
+struct sof_ipc_pcm_params {
+    struct sof_ipc_cmd_hdr hdr;
+    uint32_t comp_id;
+    uint32_t flags;
+    uint32_t reserved[2];
+    struct sof_ipc_stream_params params;
+} SOF_PACKED;
+
+struct sof_ipc_pcm_params_reply {
+    struct sof_ipc_reply rhdr;
+    uint32_t comp_id;
+    uint32_t posn_offset;
+} SOF_PACKED;
+
+struct sof_ipc_stream {
+    struct sof_ipc_cmd_hdr hdr;
+    uint32_t comp_id;
+} SOF_PACKED;
+
 SOF_PACKED_END
 
 #ifdef __cplusplus
@@ -363,4 +414,9 @@ static_assert(sizeof(struct sof_ipc_pipe_comp_connect) == 16, "abi");
 static_assert(sizeof(struct sof_ipc_dai_ssp_params) == 60, "abi");
 static_assert(sizeof(struct sof_ipc_dai_config) == SOF_IPC_DAI_CONFIG_SIZE, "abi");
 static_assert(offsetof(struct sof_ipc_dai_config, ssp) == 52, "abi");
+static_assert(sizeof(struct sof_ipc_host_buffer) == 28, "abi");
+static_assert(sizeof(struct sof_ipc_stream_params) == 84, "abi");
+static_assert(sizeof(struct sof_ipc_pcm_params) == 108, "abi");
+static_assert(sizeof(struct sof_ipc_pcm_params_reply) == 20, "abi");
+static_assert(sizeof(struct sof_ipc_stream) == 12, "abi");
 #endif
