@@ -26,7 +26,8 @@ foreach ($d in $devs) {
     Write-Host ""
     Write-Host ("Boot stage : {0}" -f $p.OpenSofBootStage)
     Write-Host ("NTSTATUS   : 0x{0:X8}" -f $p.OpenSofBootStatus)
-    Write-Host ("SOF error  : {0}" -f [int32]$p.OpenSofSofError)
+    $sofErr = [BitConverter]::ToInt32([BitConverter]::GetBytes([uint32]([int64]$p.OpenSofSofError -band 0xFFFFFFFF)), 0)
+    Write-Host ("SOF error  : {0}" -f $sofErr)
     Write-Host ("ROM status : 0x{0:X8}" -f $p.OpenSofRomStatus)
     Write-Host ("ROM error  : 0x{0:X8}" -f $p.OpenSofRomError)
     Write-Host ("Attempts   : {0}" -f $p.OpenSofBootAttempts)
