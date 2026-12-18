@@ -76,3 +76,13 @@ chips, the topology's speaker path and your hardware test log.
 ## Building
 
 See [Building](README.md#building) in the README.
+
+## Releases (maintainers)
+
+1. Bump `VERSION` (and `OSOF_VERSION` in `driver/opensofaudio.cpp`), and add
+   `docs/releases/vX.Y.Z.md` with the release notes. Merge to `main`.
+2. Go to **Actions → build → Run workflow** on `main` and enter the tag
+   (e.g. `v1.0.0`). Pushing a `vX.Y.Z` tag works too.
+3. CI builds and tests the driver, then publishes a release with
+   `OpenSOF-Audio-X.Y.Z.zip`.
+

@@ -4,6 +4,14 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Make a GitHub release with this tag (e.g. v1.0.0). Leave empty for a normal build."
+        required: false
+        default: ""
+
+permissions:
+  contents: read
 
 jobs:
   host-tests:
@@ -52,7 +60,7 @@ jobs:
           Copy-Item scripts\diag.ps1 package\
           Copy-Item scripts\uninstall.ps1 package\
 
-          $version = "1.0.0.${{ github.run_number }}"
+          $version = "$((Get-Content VERSION -Raw).Trim()).${{ github.run_number }}"
           & "$bin\stampinf.exe" -f "$pkg\opensofaudio.inf" -d '*' -a amd64 -v $version
           if ($LASTEXITCODE) { throw "stampinf failed" }
 
@@ -77,3 +85,50 @@ jobs:
         with:
           name: opensofaudio-${{ github.run_number }}
           path: package
+
+  # Publishes the driver package as a GitHub release: either from the
+  # "Run workflow" button with a release_tag, or by pushing a v* tag.
+  # Release notes come from docs/releases/<tag>.md when that file exists.
+  release:
+    needs: [host-tests, windows-driver]
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: opensofaudio-${{ github.run_number }}
+          path: pkg
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "release tag must look like v1.2.3, got '$TAG'" >&2
+            exit 1
+          fi
+          ver="${TAG#v}"
+          file_ver="$(tr -d '[:space:]' < VERSION)"
+          if [ "$ver" != "$file_ver" ]; then
+            echo "tag $TAG doesn't match VERSION ($file_ver); bump VERSION first" >&2
+            exit 1
+          fi
+          zip="OpenSOF-Audio-${ver}.zip"
+          (cd pkg && zip -r -q "../$zip" .)
+          notes="docs/releases/${TAG}.md"
+          if [ ! -f "$notes" ]; then
+            notes="$RUNNER_TEMP/notes.md"
+            echo "OpenSOF Audio ${ver}. See the [install guide](docs/INSTALL.md) and README for known issues." > "$notes"
+          fi
+          printf '\n\nDriver package version: `%s.%s`\n' "$ver" "${{ github.run_number }}" >> "$notes"
+          gh release create "$TAG" "$zip" \
+            --title "OpenSOF Audio ${ver}" \
+            --notes-file "$notes" \
+            --target "$GITHUB_SHA"
+
