@@ -23,7 +23,10 @@ reset `GPIO_144`:
 | Dialog DA7219 | 0x1a | `DLGS7219` | `sof-glk-da7219.tplg` | `coolstar/da7219` (`ACPI\DLGS7219`) |
 | Realtek RT5682 | 0x1a | `10EC5682` | `sof-glk-rt5682.tplg` | `coolstar/rt5682` (`ACPI\10EC5682`) |
 
-**Most likely: CS42L42.** Confirm on the device (see checklist below).
+**Confirmed on the user's device (2026-12-19): DA7219** (`ACPI\DLGS7219\1`,
+status Error = no driver yet). So the topology is `sof-glk-da7219.tplg`, the
+machine is `glk_da7219_def` (codec **SSP2**, amp **SSP1**, DMIC01, HDMI), and
+the codec driver is `coolstar/da7219`.
 
 Speaker amp: **MAX98357A**, ACPI HID `MX98357A`, `sdmode_gpio` = `GPIO_91`
 (active high), `sdmode_delay` = 5 (baseboard devicetree). Open driver:
@@ -82,7 +85,7 @@ interface, so the codec isn't involved.
 - [ ] Device Manager → View → Devices by connection, or just look under
       "Other devices" / "System devices":
   - [ ] the HDA controller is `PCI\VEN_8086&DEV_3198`
-  - [ ] which codec ACPI ID is present: `ACPI\10134242`, `ACPI\DLGS7219` or `ACPI\10EC5682`
+  - [x] which codec ACPI ID is present: **`ACPI\DLGS7219`**
   - [ ] `ACPI\MX98357A` is present
 - [ ] Install CoolStar's **free** open drivers: `sklhdaudbus`, plus the codec driver
       and `max98357a`. Then check that an "Intel Audio DSP" device appears with ID
