@@ -2,41 +2,48 @@
 
 A free, open-source Windows driver for the Intel audio DSP on Chromebooks,
 built on [Sound Open Firmware](https://github.com/thesofproject/sof).
-It's meant to replace the paid SOF driver in CoolStar's stack. It works
-alongside CoolStar's **free, open-source** bus and codec drivers.
+It replaces the paid SOF DSP driver in CoolStar's stack and works alongside
+CoolStar's **free, open-source** bus, codec and amp drivers.
 
-> ⚠️ Early development. The driver boots SOF on real hardware and talks to it
-> over IPC. **There's no sound yet.**
+**Version 1.0.0**: the built-in speakers work in Windows. 🔊
 
-## Status
+## What works
 
-| Milestone | State |
+| Feature | State |
 |---|---|
-| Bind to the DSP device from `sklhdaudbus` | ✅ works on fleex |
-| Boot SOF firmware (ROM init → code loader → FW_READY) | ✅ works on fleex (SOF 2.2.0, ABI 3.22.1) |
-| IPC3 round trip (host → DSP → host) | ✅ works on fleex |
-| Topology parse (`sof-glk-da7219.tplg`) | ✅ works on fleex |
-| Speaker pipeline setup over IPC3 (PCM 0 → SSP1) | ✅ works on fleex (all 12 IPCs accepted) |
-| Speaker sound (driver-internal test tone) | ✅ heard on fleex |
-| Speaker playback from Windows (WaveRT) | ✅ works on fleex (48 kHz / 16-bit / stereo) |
-| Headphones / jack, DMIC, headset mic | todo |
-| Sleep / resume | todo (currently bluescreens, don't sleep) |
+| Bind to the DSP device from `sklhdaudbus` | ✅ |
+| Boot SOF firmware (ROM init → code loader → FW_READY) | ✅ SOF 2.2.0, ABI 3.22.1 |
+| IPC3 messaging with the DSP | ✅ |
+| Topology parsing (`sof-glk-da7219.tplg`) | ✅ |
+| Speaker pipeline in the DSP (PCM 0 → SSP1 → MAX98357A) | ✅ |
+| **Speakers** endpoint in Windows (WaveRT, 48 kHz / 16-bit / stereo) | ✅ |
+| Amp on/off with playback (via CoolStar's `max98357a` driver) | ✅ |
 
-First target board: **Dell Chromebook 3100 2-in-1 (`fleex`, Gemini Lake)**
-with DA7219 + MAX98357A. See [docs/fleex.md](docs/fleex.md) and
-[RESEARCH.md](RESEARCH.md).
+Tested on the **Dell Chromebook 3100 2-in-1 (`fleex`, Gemini Lake)** with
+DA7219 + MAX98357A. See [docs/fleex.md](docs/fleex.md) for the board notes
+and hardware test log, and [RESEARCH.md](RESEARCH.md) for background.
 
-## Layout
+## Known issues (to be fixed later)
 
-```
-src/sof/      portable SOF core (DSP boot, IPC3, topology, pipelines), no OS deps
-driver/       Windows PortCls driver, INF, VS project
-tests/        host unit tests, including a simulated cAVS 1.5 DSP
-firmware/     SOF firmware + topology from sof-bin (Intel BSD licence)
-scripts/      install / diagnostics / uninstall for testers
-```
+- **Sleep / resume:** a long sleep (around 20 minutes or more) can bluescreen
+  on wake. The driver has no power management yet, so the DSP loses its
+  firmware and pipeline state while asleep. Until this is fixed, shut down
+  or restart instead of sleeping for long.
+- **Speakers only.** Headphones, jack detection, the internal microphones
+  (DMIC) and the headset mic aren't supported yet. Plugging in headphones
+  won't switch the output.
+- **One fixed format:** 48 kHz, 16-bit, stereo. Windows converts everything
+  else to that.
+- **No hardware volume:** the Windows volume slider uses software volume.
+- **Only Gemini Lake is supported.** The INF matches only the GLK DSP
+  (`CTLR_DEV_3198`), and only the fleex topology is shipped.
+- **Test-signed only:** you need Secure Boot off and test signing on.
+- Messages the DSP sends on its own (traces, xrun notices) are only read
+  while the driver is sending a command.
+- Disabling or uninstalling the device while audio is playing hasn't been
+  tested much.
 
-## Testing on a Chromebook
+## Install
 
 You need:
 - Windows on MrChromebox UEFI firmware, with **Secure Boot off**
@@ -47,19 +54,41 @@ You need:
 Then:
 1. Download the latest `opensofaudio-N` artifact from the **Actions** tab
    and unzip it.
-2. In an Administrator PowerShell, inside the unzipped folder, run
-   `powershell -ExecutionPolicy Bypass -File .\install.ps1`
-3. Read the output, or run `.\diag.ps1` again later. The driver writes its
-   boot log to the device's registry key.
+2. In an Administrator PowerShell, inside the unzipped folder, run:
+   ```powershell
+   Set-ExecutionPolicy -Scope Process Bypass -Force
+   .\install.ps1
+   ```
+3. Pick **Speakers** in Settings → System → Sound.
 
-To remove it, run `.\uninstall.ps1`.
+`.\diag.ps1` prints the driver's status and boot log, which is handy for bug
+reports. To remove the driver, run `.\uninstall.ps1`. If something goes
+badly wrong, boot into Safe Mode and run `.\uninstall.ps1` from there.
+
+## Layout
+
+```
+src/sof/      portable SOF core (DSP boot, IPC3, topology, pipelines), no OS deps
+driver/       Windows PortCls driver (adapter + WaveRT/topology miniports), INF
+tests/        host unit tests, including a simulated cAVS 1.5 DSP
+firmware/     SOF firmware + topology from sof-bin (Intel licence)
+scripts/      install / diagnostics / uninstall
+```
 
 ## Building
 
 - **Driver:** Visual Studio 2022 + WDK, then run
   `msbuild driver\opensofaudio.vcxproj /p:Configuration=Release /p:Platform=x64`.
-  CI does this on every push and produces a test-signed package.
-- **Host tests:** `make -C tests`
+  CI builds a test-signed package on every push.
+- **Host tests:** `make -C tests`. These run the real firmware and topology
+  through a simulated DSP.
+
+## Roadmap
+
+1. Sleep / resume (D3 → D0: reboot the DSP and rebuild the pipelines)
+2. Headphones + jack detection (DA7219, SSP2)
+3. Headset mic and internal DMIC
+4. More formats, hardware volume, other Chromebook boards
 
 ## License
 
