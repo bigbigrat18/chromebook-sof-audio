@@ -498,7 +498,7 @@ static NTSTATUS StartDevice(PDEVICE_OBJECT DeviceObject, PIRP Irp, PRESOURCELIST
 
     POSOF_CONTEXT ctx = GetContext(DeviceObject);
     ctx->LogLen = 0;
-    Logf(ctx, "OpenSOF Audio starting (built " __DATE__ " " __TIME__ ")");
+    Logf(ctx, "OpenSOF Audio starting (milestone 1)");
 
     NTSTATUS bootStatus = BootDsp(ctx);
     WriteDiagnostics(ctx, bootStatus);
