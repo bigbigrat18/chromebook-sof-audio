@@ -31,6 +31,11 @@ foreach ($d in $devs) {
     Write-Host ("ROM status : 0x{0:X8}" -f $p.OpenSofRomStatus)
     Write-Host ("ROM error  : 0x{0:X8}" -f $p.OpenSofRomError)
     Write-Host ("Attempts   : {0}" -f $p.OpenSofBootAttempts)
+    if ($null -ne $p.OpenSofIpcPing) {
+        $ping = [BitConverter]::ToInt32([BitConverter]::GetBytes([uint32]([int64]$p.OpenSofIpcPing -band 0xFFFFFFFF)), 0)
+        $txt = switch ($ping) { 0 { 'OK' } 1 { 'not run' } default { "failed ($ping)" } }
+        Write-Host ("IPC ping   : {0}" -f $txt)
+    }
     if ($p.OpenSofFirmwareVersion) {
         Write-Host ("Firmware   : {0}" -f $p.OpenSofFirmwareVersion)
     }

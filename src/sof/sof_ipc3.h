@@ -48,6 +48,7 @@
 #define SOF_IPC_TPLG_BUFFER_FREE SOF_CMD_TYPE(0x021)
 
 #define SOF_IPC_PM_CTX_SAVE SOF_CMD_TYPE(0x001)
+#define SOF_IPC_PM_CTX_SIZE SOF_CMD_TYPE(0x003)
 #define SOF_IPC_PM_GATE SOF_CMD_TYPE(0x008)
 
 #define SOF_IPC_DAI_CONFIG SOF_CMD_TYPE(0x001)
@@ -152,6 +153,21 @@ struct sof_ext_man_header {
     uint32_t full_size;
     uint32_t header_size;
     uint32_t header_version;
+} SOF_PACKED;
+
+enum sof_ext_man_elem_type {
+    SOF_EXT_MAN_ELEM_FW_VERSION = 0,
+    SOF_EXT_MAN_ELEM_WINDOW = 1,
+    SOF_EXT_MAN_ELEM_CC_VERSION = 2,
+    SOF_EXT_MAN_ELEM_PROBE_INFO = 3,
+    SOF_EXT_MAN_ELEM_DBG_ABI = 4,
+    SOF_EXT_MAN_ELEM_CONFIG_DATA = 5,
+    SOF_EXT_MAN_ELEM_PLATFORM_CONFIG_DATA = 6,
+};
+
+struct sof_ext_man_elem_header {
+    uint32_t type;
+    uint32_t size;  // including this header
 } SOF_PACKED;
 
 SOF_PACKED_END

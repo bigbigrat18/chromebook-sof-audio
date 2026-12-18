@@ -73,6 +73,11 @@ struct sof_dsp {
     struct sof_mailbox debug_box;
     uint32_t exception_offset;
     int booted;
+
+    // memory windows described by the firmware image's extended manifest
+    // (newer firmware no longer repeats them in the FW_READY mailbox)
+    struct sof_ipc_window man_windows;
+    int have_man_windows;
 };
 
 // Initialise the structure. Copies the HAL.
@@ -81,6 +86,10 @@ void sof_dsp_init(struct sof_dsp *dsp, const struct sof_hal *hal);
 // Size of the extended manifest at the start of a .ri image (0 if none,
 // negative on error). The DSP is loaded with the bytes after it.
 int sof_fw_ext_manifest_size(const void *fw, uint32_t size);
+
+// Parse the extended manifest elements we need (memory windows).
+// Called by sof_dsp_boot; exposed for tests.
+int sof_fw_parse_ext_manifest(struct sof_dsp *dsp, const void *fw, uint32_t size);
 
 // Full cold boot: ROM init, code-loader DMA, wait for FW_READY.
 // Runs at PASSIVE level. Interrupts are not needed (everything is polled).

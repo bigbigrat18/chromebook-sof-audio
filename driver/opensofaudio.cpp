@@ -37,6 +37,7 @@ typedef struct _OSOF_CONTEXT {
     ULONG ClSize;
 
     struct sof_dsp Dsp;
+    LONG IpcPing;  // result of the post-boot IPC round trip (1 = not run)
 
     // boot log, NUL separated lines (REG_MULTI_SZ is built from it)
     char Log[OSOF_LOG_SIZE];
@@ -114,6 +115,7 @@ static void WriteDiagnostics(POSOF_CONTEXT ctx, NTSTATUS bootStatus)
     RegSetDword(key, L"OpenSofRomStatus", dsp->last_rom_status);
     RegSetDword(key, L"OpenSofRomError", dsp->last_rom_error);
     RegSetDword(key, L"OpenSofBootAttempts", dsp->boot_attempts);
+    RegSetDword(key, L"OpenSofIpcPing", (ULONG)ctx->IpcPing);
     if (dsp->booted) {
         const struct sof_ipc_fw_version *v = &dsp->fw_ready.version;
         char tag[7];
@@ -469,6 +471,16 @@ static NTSTATUS BootDsp(POSOF_CONTEXT ctx)
         Logf(ctx, "SOF boot failed: %d at stage %s", ret, sof_stage_name(ctx->Dsp.stage));
         return STATUS_DEVICE_NOT_READY;
     }
+
+    // Prove the host->DSP->host IPC path with a harmless message: the
+    // firmware answers PM_CTX_SIZE with an empty success reply.
+    struct sof_ipc_cmd_hdr ping;
+    ping.size = sizeof(ping);
+    ping.cmd = SOF_IPC_GLB_PM_MSG | SOF_IPC_PM_CTX_SIZE;
+    struct sof_ipc_reply reply;
+    RtlZeroMemory(&reply, sizeof(reply));
+    ctx->IpcPing = sof_ipc3_tx(&ctx->Dsp, &ping, sizeof(ping), &reply, sizeof(reply), 100000);
+    Logf(ctx, "IPC ping: result %d, reply cmd %08x size %u", ctx->IpcPing, reply.hdr.cmd, reply.hdr.size);
     return STATUS_SUCCESS;
 }
 
@@ -498,7 +510,8 @@ static NTSTATUS StartDevice(PDEVICE_OBJECT DeviceObject, PIRP Irp, PRESOURCELIST
 
     POSOF_CONTEXT ctx = GetContext(DeviceObject);
     ctx->LogLen = 0;
-    Logf(ctx, "OpenSOF Audio starting (milestone 1)");
+    ctx->IpcPing = 1;
+    Logf(ctx, "OpenSOF Audio starting (milestone 1b)");
 
     NTSTATUS bootStatus = BootDsp(ctx);
     WriteDiagnostics(ctx, bootStatus);

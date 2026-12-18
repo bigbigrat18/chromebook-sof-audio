@@ -439,9 +439,44 @@ err:
     return ret;
 }
 
-// Parse ext data that follows sof_ipc_fw_ready in the mailbox.
-static void parse_ext_data(struct sof_dsp *dsp, uint32_t offset)
+static void apply_windows(struct sof_dsp *dsp, const struct sof_ipc_window *w, const char *src)
 {
+    uint32_t n = w->num_windows > SOF_IPC_MAX_ELEMS ? SOF_IPC_MAX_ELEMS : w->num_windows;
+    for (uint32_t i = 0; i < n; i++) {
+        const struct sof_ipc_window_elem *e = &w->window[i];
+        uint32_t off = CAVS_SRAM_WINDOW_OFFSET(e->id) + e->offset;
+        switch (e->type) {
+        case SOF_IPC_REGION_UPBOX:
+            dsp->dsp_box.offset = off;
+            dsp->dsp_box.size = e->size;
+            break;
+        case SOF_IPC_REGION_DOWNBOX:
+            dsp->host_box.offset = off;
+            dsp->host_box.size = e->size;
+            break;
+        case SOF_IPC_REGION_STREAM:
+            dsp->stream_box.offset = off;
+            dsp->stream_box.size = e->size;
+            break;
+        case SOF_IPC_REGION_DEBUG:
+            dsp->debug_box.offset = off;
+            dsp->debug_box.size = e->size;
+            break;
+        case SOF_IPC_REGION_EXCEPTION:
+            dsp->exception_offset = off;
+            break;
+        default:
+            break;
+        }
+        sof_log(dsp, "%s window type %u id %u offset %x size %x", src, e->type, e->id, off, e->size);
+    }
+}
+
+// Parse ext data that follows sof_ipc_fw_ready in the mailbox.
+// Returns 1 if a window descriptor was found there.
+static int parse_ext_data(struct sof_dsp *dsp, uint32_t offset)
+{
+    int found = 0;
     for (int guard = 0; guard < 16; guard++) {
         struct sof_ipc_ext_data_hdr eh;
         sof_mailbox_read(dsp, offset, &eh, sizeof(eh));
@@ -451,40 +486,54 @@ static void parse_ext_data(struct sof_dsp *dsp, uint32_t offset)
             struct sof_ipc_window w;
             sof_memset(&w, 0, sizeof(w));
             sof_mailbox_read(dsp, offset, &w, eh.hdr.size);
-            uint32_t n = w.num_windows > SOF_IPC_MAX_ELEMS ? SOF_IPC_MAX_ELEMS : w.num_windows;
-            for (uint32_t i = 0; i < n; i++) {
-                const struct sof_ipc_window_elem *e = &w.window[i];
-                uint32_t off = CAVS_SRAM_WINDOW_OFFSET(e->id) + e->offset;
-                switch (e->type) {
-                case SOF_IPC_REGION_UPBOX:
-                    dsp->dsp_box.offset = off;
-                    dsp->dsp_box.size = e->size;
-                    break;
-                case SOF_IPC_REGION_DOWNBOX:
-                    dsp->host_box.offset = off;
-                    dsp->host_box.size = e->size;
-                    break;
-                case SOF_IPC_REGION_STREAM:
-                    dsp->stream_box.offset = off;
-                    dsp->stream_box.size = e->size;
-                    break;
-                case SOF_IPC_REGION_DEBUG:
-                    dsp->debug_box.offset = off;
-                    dsp->debug_box.size = e->size;
-                    break;
-                case SOF_IPC_REGION_EXCEPTION:
-                    dsp->exception_offset = off;
-                    break;
-                default:
-                    break;
-                }
-                sof_log(dsp, "window type %u id %u offset %x size %x", e->type, e->id, off, e->size);
-            }
+            apply_windows(dsp, &w, "mailbox");
+            found = 1;
         } else {
             sof_log(dsp, "ext data type %u size %u", eh.type, eh.hdr.size);
         }
         offset += eh.hdr.size;
     }
+    return found;
+}
+
+extern "C" int sof_fw_parse_ext_manifest(struct sof_dsp *dsp, const void *fw, uint32_t size)
+{
+    const uint8_t *base = (const uint8_t *)fw;
+    struct sof_ext_man_header head;
+    if (size < sizeof(head))
+        return SOF_ERR_INVAL;
+    sof_memcpy(&head, base, sizeof(head));
+    if (head.magic != SOF_EXT_MAN_MAGIC_NUMBER)
+        return 0;
+    if (head.full_size > size || head.header_size > head.full_size || head.header_size < sizeof(head))
+        return SOF_ERR_INVAL;
+    if ((head.header_version >> 24) != 1) {
+        sof_log(dsp, "unsupported ext manifest version %x", head.header_version);
+        return SOF_ERR_INVAL;
+    }
+
+    uint32_t off = head.header_size;
+    uint32_t remaining = head.full_size - head.header_size;
+    while (remaining > sizeof(struct sof_ext_man_elem_header)) {
+        struct sof_ext_man_elem_header eh;
+        sof_memcpy(&eh, base + off, sizeof(eh));
+        if (eh.size < sizeof(eh) || eh.size > remaining) {
+            sof_log(dsp, "bad ext manifest element type %u size %u", eh.type, eh.size);
+            return SOF_ERR_INVAL;
+        }
+        if (eh.type == SOF_EXT_MAN_ELEM_WINDOW) {
+            uint32_t wsize = eh.size - (uint32_t)sizeof(eh);
+            if (wsize > sizeof(dsp->man_windows))
+                wsize = sizeof(dsp->man_windows);
+            sof_memset(&dsp->man_windows, 0, sizeof(dsp->man_windows));
+            sof_memcpy(&dsp->man_windows, base + off + sizeof(eh), wsize);
+            if (dsp->man_windows.num_windows && dsp->man_windows.num_windows <= SOF_IPC_MAX_ELEMS)
+                dsp->have_man_windows = 1;
+        }
+        off += eh.size;
+        remaining -= eh.size;
+    }
+    return (int)head.full_size;
 }
 
 static void host_done(struct sof_dsp *dsp)
@@ -510,7 +559,10 @@ static int handle_fw_ready(struct sof_dsp *dsp)
         return SOF_ERR_PROTO;
     }
 
-    parse_ext_data(dsp, CAVS_MBOX_UPLINK_OFFSET + sizeof(struct sof_ipc_fw_ready));
+    if (!parse_ext_data(dsp, CAVS_MBOX_UPLINK_OFFSET + sizeof(struct sof_ipc_fw_ready))) {
+        if (dsp->have_man_windows)
+            apply_windows(dsp, &dsp->man_windows, "manifest");
+    }
     if (!dsp->host_box.size || !dsp->dsp_box.size) {
         sof_log(dsp, "firmware did not describe IPC mailboxes");
         return SOF_ERR_PROTO;
@@ -566,7 +618,8 @@ extern "C" int sof_dsp_boot(struct sof_dsp *dsp, const void *fw, uint32_t size)
     dsp->dsp_box.size = 0;
     dsp->host_box.offset = dsp->host_box.size = 0;
 
-    int man = sof_fw_ext_manifest_size(fw, size);
+    dsp->have_man_windows = 0;
+    int man = sof_fw_parse_ext_manifest(dsp, fw, size);
     if (man < 0) {
         sof_log(dsp, "bad firmware extended manifest");
         dsp->last_error = man;
@@ -575,7 +628,8 @@ extern "C" int sof_dsp_boot(struct sof_dsp *dsp, const void *fw, uint32_t size)
     reach(dsp, SOF_STAGE_MANIFEST);
     const uint8_t *payload = (const uint8_t *)fw + man;
     uint32_t payload_size = size - (uint32_t)man;
-    sof_log(dsp, "firmware %u bytes, ext manifest %u, payload %u", size, (uint32_t)man, payload_size);
+    sof_log(dsp, "firmware %u bytes, ext manifest %u, payload %u, manifest windows %u", size,
+            (uint32_t)man, payload_size, dsp->have_man_windows ? dsp->man_windows.num_windows : 0);
 
     ret = dsp->hal.cl_prepare(dsp->hal.ctx, payload, payload_size, &tag);
     if (ret) {

@@ -37,6 +37,7 @@ struct SimDsp {
     int ipc_tx_count = 0;
     bool fail_rom = false;       // ROM never acknowledges
     bool bad_abi = false;        // FW reports an incompatible ABI
+    bool mailbox_windows = true; // FW repeats its windows after FW_READY (older FW)
     std::vector<std::string> log;
 
     uint32_t r(uint32_t off) const {
@@ -58,6 +59,12 @@ struct SimDsp {
         fr.version.abi_version = ((bad_abi ? 4u : 3u) << 24) | (23u << 12) | 1u;
         std::memcpy(&bar[CAVS_MBOX_UPLINK_OFFSET], &fr, sizeof(fr));
 
+        if (!mailbox_windows) {
+            // like SOF 2.2 on fleex: nothing useful after fw_ready
+            w(CAVS_MBOX_UPLINK_OFFSET + sizeof(fr) + 4, 0);
+            w(CAVS_REG_HIPCT, r(CAVS_REG_HIPCT) | CAVS_HIPCT_BUSY);
+            return;
+        }
         // window descriptor right after fw_ready
         sof_ipc_window win{};
         win.num_windows = 3;
@@ -176,8 +183,12 @@ static sof_hal make_hal(SimDsp *s) {
 
 static std::vector<uint8_t> make_fake_fw() {
     std::vector<uint8_t> fw(0x300 + 4096, 0xAB);
-    sof_ext_man_header h{SOF_EXT_MAN_MAGIC_NUMBER, 0x300, 16, 1};
+    sof_ext_man_header h{SOF_EXT_MAN_MAGIC_NUMBER, 0x300, 16, 0x01000000};
     std::memcpy(fw.data(), &h, sizeof(h));
+    // one empty config element filling the rest of the manifest
+    std::memset(fw.data() + 16, 0, 0x300 - 16);
+    sof_ext_man_elem_header e{SOF_EXT_MAN_ELEM_CONFIG_DATA, 0x300 - 16};
+    std::memcpy(fw.data() + 16, &e, sizeof(e));
     return fw;
 }
 
@@ -264,13 +275,54 @@ static void test_real_firmware_manifest(const char *path) {
     CHECK(man > 0);
     CHECK((size_t)man < fw.size());
 
-    // and the whole boot against the simulator with the real image
+    // and the whole boot against the simulator with the real image, with the
+    // firmware behaving like the one on the real Chromebook: no windows in
+    // the FW_READY mailbox, so they must come from the image's manifest
     SimDsp sim;
+    sim.mailbox_windows = false;
     sof_hal hal = make_hal(&sim);
     sof_dsp dsp;
     sof_dsp_init(&dsp, &hal);
     CHECK(sof_dsp_boot(&dsp, fw.data(), (uint32_t)fw.size()) == 0);
     CHECK(sim.cl_payload.size() == fw.size() - (size_t)man);
+    CHECK(dsp.have_man_windows == 1);
+    CHECK(dsp.man_windows.num_windows == 7);
+    CHECK(dsp.dsp_box.offset == 0x81000 && dsp.dsp_box.size == 0x1000);
+    CHECK(dsp.host_box.offset == 0xa0000 && dsp.host_box.size == 0x2000);
+    CHECK(dsp.stream_box.offset == 0xc1000 && dsp.stream_box.size == 0x1000);
+    CHECK(dsp.debug_box.offset == 0xc0000);
+    CHECK(dsp.exception_offset == 0xc0800);
+
+    // IPC works with the manifest mailboxes
+    sof_ipc_cmd_hdr msg{sizeof(sof_ipc_cmd_hdr), SOF_IPC_GLB_PM_MSG};
+    sof_ipc_reply rep{};
+    CHECK(sof_ipc3_tx(&dsp, &msg, sizeof(msg), &rep, sizeof(rep), 10000) == 0);
+    CHECK(rep.hdr.cmd == SOF_IPC_GLB_REPLY);
+}
+
+static void test_no_windows_anywhere() {
+    // fake image without a window element and FW without mailbox windows:
+    // must fail cleanly with SOF_ERR_PROTO (what milestone 1 hit on hardware)
+    SimDsp sim;
+    sim.mailbox_windows = false;
+    sof_hal hal = make_hal(&sim);
+    sof_dsp dsp;
+    sof_dsp_init(&dsp, &hal);
+    auto fw = make_fake_fw();
+    CHECK(sof_dsp_boot(&dsp, fw.data(), (uint32_t)fw.size()) == SOF_ERR_PROTO);
+    CHECK(dsp.stage == SOF_STAGE_FW_ENTERED);
+}
+
+static void test_bad_manifest() {
+    SimDsp sim;
+    sof_hal hal = make_hal(&sim);
+    sof_dsp dsp;
+    sof_dsp_init(&dsp, &hal);
+    auto fw = make_fake_fw();
+    sof_ext_man_elem_header e{SOF_EXT_MAN_ELEM_CONFIG_DATA, 0xFFFF};  // overruns
+    std::memcpy(fw.data() + 16, &e, sizeof(e));
+    CHECK(sof_dsp_boot(&dsp, fw.data(), (uint32_t)fw.size()) == SOF_ERR_INVAL);
+    CHECK(!sim.cl_prepared);
 }
 
 static void test_format() {
@@ -286,6 +338,8 @@ int main(int argc, char **argv) {
     test_happy_path();
     test_rom_never_answers();
     test_bad_abi();
+    test_no_windows_anywhere();
+    test_bad_manifest();
     test_real_firmware_manifest(argc > 1 ? argv[1] : "firmware/intel/sof/community/sof-glk.ri");
     if (g_failures) {
         std::printf("test_boot_sim: %d failure(s)\n", g_failures);
