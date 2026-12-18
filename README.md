@@ -20,7 +20,8 @@ CoolStar's **free, open-source** bus, codec and amp drivers.
 | Amp on/off with playback (via CoolStar's `max98357a` driver) | ✅ |
 
 Tested on the **Dell Chromebook 3100 2-in-1 (`fleex`, Gemini Lake)** with
-DA7219 + MAX98357A. See [docs/fleex.md](docs/fleex.md) for the board notes
+DA7219 + MAX98357A. Other Gemini Lake boards with the same two chips should
+work but haven't been tested yet. See [docs/fleex.md](docs/fleex.md) for the board notes
 and hardware test log, and [RESEARCH.md](RESEARCH.md) for background.
 
 ## Known issues (to be fixed later)
@@ -45,25 +46,21 @@ and hardware test log, and [RESEARCH.md](RESEARCH.md) for background.
 
 ## Install
 
-You need:
-- Windows on MrChromebox UEFI firmware, with **Secure Boot off**
-- **test signing on**: `bcdedit /set testsigning on`, then reboot
-- CoolStar's free drivers: `sklhdaudbus` (HD Audio bus), your codec driver
-  (e.g. `da7219`) and `max98357a`
+👉 **Follow the step-by-step guide: [docs/INSTALL.md](docs/INSTALL.md)**
 
-Then:
-1. Download the latest `opensofaudio-N` artifact from the **Actions** tab
-   and unzip it.
-2. In an Administrator PowerShell, inside the unzipped folder, run:
-   ```powershell
-   Set-ExecutionPolicy -Scope Process Bypass -Force
-   .\install.ps1
-   ```
-3. Pick **Speakers** in Settings → System → Sound.
+Short version, for people who've done this before:
+- You need Secure Boot off, test signing on (`bcdedit /set testsigning on`),
+  and CoolStar's free `sklhdaudbus`, `da7219` and `max98357a` drivers.
+- Remove any other driver from the `CSAUDIO\ADSP` device.
+- Download the package and run `.\install.ps1` as Administrator.
+- Pick **Speakers** in Sound settings.
 
-`.\diag.ps1` prints the driver's status and boot log, which is handy for bug
-reports. To remove the driver, run `.\uninstall.ps1`. If something goes
-badly wrong, boot into Safe Mode and run `.\uninstall.ps1` from there.
+## Other Chromebooks: contributions welcome! 🙌
+
+Right now only Gemini Lake + DA7219 + MAX98357A is supported. **Pull requests
+adding other Chromebooks are welcome**, as are test reports from other
+boards. See [CONTRIBUTING.md](CONTRIBUTING.md) for what a new board needs and
+how to report results.
 
 ## Layout
 

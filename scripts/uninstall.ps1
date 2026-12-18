@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: BSD-3-Clause
 # Removes every installed copy of the OpenSOF Audio driver package.
-# Run from an elevated PowerShell.
+# Also removes the OpenSOF test certificates. Run from an elevated PowerShell.
 
 $ErrorActionPreference = 'Stop'
 $out = pnputil /enum-drivers | Out-String
@@ -17,3 +17,14 @@ foreach ($b in $blocks) {
     }
 }
 if (-not $found) { Write-Host "OpenSOF Audio driver package not found." }
+
+# Remove the test certificates install.ps1 trusted (each build has its own)
+foreach ($store in 'Root', 'TrustedPublisher') {
+    Get-ChildItem "Cert:\LocalMachine\$store" |
+        Where-Object { $_.Subject -eq 'CN=OpenSOF Audio Test Signing' } |
+        ForEach-Object {
+            Write-Host "Removing test certificate $($_.Thumbprint) from $store"
+            Remove-Item -Path $_.PSPath
+        }
+}
+Write-Host "To leave test mode: bcdedit /set testsigning off, then reboot."
