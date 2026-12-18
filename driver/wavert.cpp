@@ -26,6 +26,15 @@ struct OsofNewTag {};
 inline void *operator new(size_t, void *where, OsofNewTag) { return where; }
 inline void operator delete(void *, void *, OsofNewTag) {}
 
+// The compiler references the sized global delete from deleting destructors
+// in the interface vtables. We never delete through it (OsofDelete frees),
+// but it must exist for the link.
+void __cdecl operator delete(void *p, size_t)
+{
+    if (p)
+        ExFreePoolWithTag(p, OSOF_RT_TAG);
+}
+
 template <class T, class A> static T *OsofNew(A arg)
 {
     void *mem = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(T), OSOF_RT_TAG);
