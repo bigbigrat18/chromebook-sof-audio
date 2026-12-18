@@ -327,6 +327,39 @@ struct sof_ipc_dai_ssp_params {
     uint32_t bclk_delay;
 } SOF_PACKED;
 
+// DMIC: one entry per 2-channel PDM controller (dai-intel.h)
+#define SOF_DAI_INTEL_DMIC_NUM_CTRL 4
+struct sof_ipc_dai_dmic_pdm_ctrl {
+    struct sof_ipc_hdr hdr;
+    uint16_t id;
+    uint16_t enable_mic_a;
+    uint16_t enable_mic_b;
+    uint16_t polarity_mic_a;
+    uint16_t polarity_mic_b;
+    uint16_t clk_edge;
+    uint16_t skew;
+    uint16_t reserved[3];
+} SOF_PACKED;
+
+struct sof_ipc_dai_dmic_params {
+    struct sof_ipc_hdr hdr;
+    uint32_t driver_ipc_version;
+    uint32_t pdmclk_min;
+    uint32_t pdmclk_max;
+    uint32_t fifo_fs;
+    uint32_t reserved_1;
+    uint16_t fifo_bits;
+    uint16_t fifo_bits_b;
+    uint16_t duty_min;
+    uint16_t duty_max;
+    uint32_t num_pdm_active;
+    uint32_t wake_up_time;
+    uint32_t min_clock_on_time;
+    uint32_t unmute_ramp_time;
+    uint32_t reserved[5];
+    struct sof_ipc_dai_dmic_pdm_ctrl pdm[SOF_DAI_INTEL_DMIC_NUM_CTRL];
+} SOF_PACKED;
+
 // The firmware's struct ends in a union whose biggest member (DMIC params)
 // makes the whole message 216 bytes; Linux always sends the full size.
 #define SOF_IPC_DAI_CONFIG_SIZE 216
@@ -340,6 +373,7 @@ struct sof_ipc_dai_config {
     uint32_t reserved[8];
     union {
         struct sof_ipc_dai_ssp_params ssp;
+        struct sof_ipc_dai_dmic_params dmic;
         uint8_t raw[SOF_IPC_DAI_CONFIG_SIZE - 52];
     };
 } SOF_PACKED;
@@ -416,6 +450,9 @@ static_assert(sizeof(struct sof_ipc_pipe_comp_connect) == 16, "abi");
 static_assert(sizeof(struct sof_ipc_dai_ssp_params) == 60, "abi");
 static_assert(sizeof(struct sof_ipc_dai_config) == SOF_IPC_DAI_CONFIG_SIZE, "abi");
 static_assert(offsetof(struct sof_ipc_dai_config, ssp) == 52, "abi");
+static_assert(sizeof(struct sof_ipc_dai_dmic_pdm_ctrl) == 24, "abi");
+static_assert(sizeof(struct sof_ipc_dai_dmic_params) == 164, "abi");
+static_assert(offsetof(struct sof_ipc_dai_config, dmic) == 52, "abi");
 static_assert(sizeof(struct sof_ipc_host_buffer) == 28, "abi");
 static_assert(sizeof(struct sof_ipc_stream_params) == 84, "abi");
 static_assert(sizeof(struct sof_ipc_pcm_params) == 108, "abi");

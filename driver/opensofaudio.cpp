@@ -4,9 +4,11 @@
 // on Chromebooks, using Sound Open Firmware.
 //
 // Binds to the DSP child of CoolStar's sklhdaudbus, boots SOF firmware,
-// loads the board's topology, builds the speaker pipeline (PCM 0) in the
-// DSP and exposes it to Windows as a "Speakers" WaveRT endpoint
-// (wavert.cpp). Every step is logged to the registry (Device Parameters).
+// loads the board's topology and builds its pipelines in the DSP: speakers
+// (PCM 0), headphones and headset mic (PCM 1) and the internal mics
+// (PCM 99). Windows gets one render and one capture WaveRT endpoint
+// (wavert.cpp); the headset jack (jack.cpp) decides which pipeline each
+// one uses. Every step is logged to the registry (Device Parameters).
 
 #include <ntddk.h>
 #include <initguid.h>
@@ -18,13 +20,16 @@
 #include "sof_hw_cavs15.h"
 #include "sof_pipe.h"
 #include "opensof_stream.h"
+#include "opensof_jack.h"
 
-#define OSOF_VERSION "1.0.0"
+#define OSOF_VERSION "1.1.0"
 #define OSOF_POOL_TAG 'FOSO'
 #define OSOF_FW_DIR L"\\SystemRoot\\System32\\drivers\\opensof\\"
-#define OSOF_LOG_SIZE 8192
+#define OSOF_LOG_SIZE 32768
 #define OSOF_TPLG_NAME L"sof-glk-da7219.tplg"
 #define OSOF_SPEAKER_PCM 0
+#define OSOF_HEADSET_PCM 1
+#define OSOF_DMIC_PCM 99
 #define OSOF_NOT_RUN 1
 
 typedef struct _OSOF_CONTEXT {
@@ -51,17 +56,32 @@ typedef struct _OSOF_CONTEXT {
     ULONG TplgFileSize;
     struct sof_tplg *Tplg;
     LONG TplgStatus;          // 1 = not run
-    struct sof_pipe SpkPipe;
-    LONG SpkPipeStatus;       // 1 = not run
+    struct sof_pipe SpkPipe;   // PCM 0 playback, SSP1 -> MAX98357A
+    LONG SpkPipeStatus;        // 1 = not run
+    struct sof_pipe HpPipe;    // PCM 1 playback, SSP2 -> DA7219
+    LONG HpPipeStatus;
+    struct sof_pipe HsMicPipe; // PCM 1 capture, DA7219 -> SSP2
+    LONG HsMicPipeStatus;
+    struct sof_pipe DmicPipe;  // PCM 99 capture, DMIC
+    LONG DmicPipeStatus;
     NTSTATUS BootStatus;
-    KMUTEX IpcLock;           // serialises IPC + stream control after boot
-    POSOF_STREAM ActiveStream;
+    KMUTEX IpcLock;            // serialises IPC + stream control after boot
+    POSOF_STREAM ActiveRender;
+    POSOF_STREAM ActiveCapture;
     BOOLEAN EndpointsInstalled;
     NTSTATUS EndpointStatus;
+    NTSTATUS CaptureEndpointStatus;
     ULONG StreamStarts;
+    ULONG CaptureStarts;
     LONG StreamLastError;
 
+    // headset jack
+    POSOF_JACK Jack;
+    ULONG JackType;            // OSOF_JACK_* bits, changed under IpcLock
+    ULONG JackEvents;
+
     // boot log, NUL separated lines (REG_MULTI_SZ is built from it)
+    KSPIN_LOCK LogLock;
     char Log[OSOF_LOG_SIZE];
     ULONG LogLen;
 } OSOF_CONTEXT, *POSOF_CONTEXT;
@@ -79,11 +99,14 @@ static void LogLine(POSOF_CONTEXT ctx, const char *line)
 {
     DbgPrintEx(DPFLTR_IHVAUDIO_ID, DPFLTR_ERROR_LEVEL, "opensof: %s\n", line);
     size_t len = strlen(line);
-    if (ctx->LogLen + len + 2 >= OSOF_LOG_SIZE)
-        return;
-    RtlCopyMemory(&ctx->Log[ctx->LogLen], line, len);
-    ctx->LogLen += (ULONG)len;
-    ctx->Log[ctx->LogLen++] = '\0';
+    KIRQL irql;
+    KeAcquireSpinLock(&ctx->LogLock, &irql);
+    if (ctx->LogLen + len + 2 < OSOF_LOG_SIZE) {
+        RtlCopyMemory(&ctx->Log[ctx->LogLen], line, len);
+        ctx->LogLen += (ULONG)len;
+        ctx->Log[ctx->LogLen++] = '\0';
+    }
+    KeReleaseSpinLock(&ctx->LogLock, irql);
 }
 
 static void Logf(POSOF_CONTEXT ctx, const char *fmt, ...)
@@ -141,7 +164,15 @@ static void WriteDiagnostics(POSOF_CONTEXT ctx, NTSTATUS bootStatus)
     RegSetDword(key, L"OpenSofTplgStatus", (ULONG)ctx->TplgStatus);
     RegSetDword(key, L"OpenSofSpeakerPipe", (ULONG)ctx->SpkPipeStatus);
     RegSetDword(key, L"OpenSofSpeakerPipeMsgs", ctx->SpkPipe.msgs_sent);
+    RegSetDword(key, L"OpenSofHeadphonePipe", (ULONG)ctx->HpPipeStatus);
+    RegSetDword(key, L"OpenSofHeadsetMicPipe", (ULONG)ctx->HsMicPipeStatus);
+    RegSetDword(key, L"OpenSofDmicPipe", (ULONG)ctx->DmicPipeStatus);
     RegSetDword(key, L"OpenSofEndpoints", (ULONG)ctx->EndpointStatus);
+    RegSetDword(key, L"OpenSofCaptureEndpoint", (ULONG)ctx->CaptureEndpointStatus);
+    RegSetDword(key, L"OpenSofJackDevice", OsofJackConnected(ctx->Jack) ? 1 : 0);
+    RegSetDword(key, L"OpenSofJackType", ctx->JackType);
+    RegSetDword(key, L"OpenSofJackEvents", ctx->JackEvents);
+    RegSetDword(key, L"OpenSofCaptureStarts", ctx->CaptureStarts);
     RegSetDword(key, L"OpenSofStreamStarts", ctx->StreamStarts);
     RegSetDword(key, L"OpenSofStreamLastError", (ULONG)ctx->StreamLastError);
     if (ctx->Tplg && ctx->TplgStatus == SOF_OK) {
@@ -170,13 +201,17 @@ static void WriteDiagnostics(POSOF_CONTEXT ctx, NTSTATUS bootStatus)
         RegSetString(key, L"OpenSofFirmwareVersion", tmp);
     }
 
-    // log as REG_MULTI_SZ
-    SIZE_T wcount = (SIZE_T)ctx->LogLen + 1;
-    PWCHAR wlog = (PWCHAR)ExAllocatePool2(POOL_FLAG_PAGED, wcount * sizeof(WCHAR), OSOF_POOL_TAG);
+    // log as REG_MULTI_SZ (copied under the lock: other threads append)
+    PWCHAR wlog = (PWCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, (OSOF_LOG_SIZE + 1) * sizeof(WCHAR), OSOF_POOL_TAG);
     if (wlog) {
-        for (ULONG i = 0; i < ctx->LogLen; i++)
+        KIRQL irql;
+        KeAcquireSpinLock(&ctx->LogLock, &irql);
+        ULONG n = ctx->LogLen;
+        for (ULONG i = 0; i < n; i++)
             wlog[i] = (WCHAR)(UCHAR)ctx->Log[i];
-        wlog[ctx->LogLen] = L'\0';
+        KeReleaseSpinLock(&ctx->LogLock, irql);
+        wlog[n] = L'\0';
+        SIZE_T wcount = (SIZE_T)n + 1;
         UNICODE_STRING us;
         RtlInitUnicodeString(&us, L"OpenSofBootLog");
         ZwSetValueKey(key, &us, 0, REG_MULTI_SZ, wlog, (ULONG)(wcount * sizeof(WCHAR)));
@@ -473,7 +508,29 @@ static int PipeSend(void *c, const void *msg, uint32_t size)
     return ret;
 }
 
-static void SetUpSpeakerPipeline(POSOF_CONTEXT ctx)
+static void SetUpPipe(POSOF_CONTEXT ctx, struct sof_pipe *p, LONG *status, uint32_t pcmId, uint32_t dir,
+                      const char *what)
+{
+    const struct sof_tplg_pcm *pcm = sof_tplg_find_pcm(ctx->Tplg, pcmId);
+    Logf(ctx, "%s pipeline: pcm %u '%s'", what, pcmId, pcm ? pcm->pcm_name : "(missing)");
+    *status = sof_pipe_setup_pcm(p, ctx->Tplg, pcmId, dir, CAVS_CORES_NUM, PipeSend, ctx);
+    if (*status != SOF_OK) {
+        Logf(ctx, "%s pipeline failed: %d (cmd %08x at %s)", what, *status, p->failed_cmd, p->failed_name);
+        return;
+    }
+    if (p->dai_type == SOF_DAI_INTEL_SSP) {
+        const struct sof_ipc_dai_ssp_params *ssp = &p->dai_config.ssp;
+        Logf(ctx, "%s pipeline %u ready: host comp %u, SSP%u fmt %04x, %u Hz, %u x %u bit, bclk %u", what,
+             p->pipeline_id, p->host_comp_id, p->dai_index, p->dai_config.format, ssp->fsync_rate, ssp->tdm_slots,
+             ssp->tdm_slot_width, ssp->bclk_rate);
+    } else {
+        const struct sof_ipc_dai_dmic_params *d = &p->dai_config.dmic;
+        Logf(ctx, "%s pipeline %u ready: host comp %u, DMIC%u %u Hz, %u PDM, clk %u-%u", what, p->pipeline_id,
+             p->host_comp_id, p->dai_index, d->fifo_fs, d->num_pdm_active, d->pdmclk_min, d->pdmclk_max);
+    }
+}
+
+static void SetUpPipelines(POSOF_CONTEXT ctx)
 {
     if (ctx->IpcPing != 0) {
         Logf(ctx, "skipping topology: IPC ping failed");
@@ -498,20 +555,11 @@ static void SetUpSpeakerPipeline(POSOF_CONTEXT ctx)
     Logf(ctx, "topology: %u widgets, %u routes, %u pcms, %u links", ctx->Tplg->num_widgets,
          ctx->Tplg->num_routes, ctx->Tplg->num_pcms, ctx->Tplg->num_links);
 
-    const struct sof_tplg_pcm *pcm = sof_tplg_find_pcm(ctx->Tplg, OSOF_SPEAKER_PCM);
-    Logf(ctx, "speaker pipeline: pcm %u '%s'", OSOF_SPEAKER_PCM, pcm ? pcm->pcm_name : "(missing)");
-    ctx->SpkPipeStatus = sof_pipe_setup_pcm(&ctx->SpkPipe, ctx->Tplg, OSOF_SPEAKER_PCM,
-                                            SOF_IPC_STREAM_PLAYBACK, CAVS_CORES_NUM, PipeSend, ctx);
-    if (ctx->SpkPipeStatus == SOF_OK) {
-        const struct sof_ipc_dai_ssp_params *ssp = &ctx->SpkPipe.dai_config.ssp;
-        Logf(ctx, "speaker pipeline %u ready: host comp %u, DAI SSP%u fmt %04x, %u Hz, %u x %u bit, bclk %u",
-             ctx->SpkPipe.pipeline_id, ctx->SpkPipe.host_comp_id, ctx->SpkPipe.dai_index,
-             ctx->SpkPipe.dai_config.format, ssp->fsync_rate, ssp->tdm_slots, ssp->tdm_slot_width,
-             ssp->bclk_rate);
-    } else {
-        Logf(ctx, "speaker pipeline failed: %d (cmd %08x at %s)", ctx->SpkPipeStatus,
-             ctx->SpkPipe.failed_cmd, ctx->SpkPipe.failed_name);
-    }
+    SetUpPipe(ctx, &ctx->SpkPipe, &ctx->SpkPipeStatus, OSOF_SPEAKER_PCM, SOF_IPC_STREAM_PLAYBACK, "speaker");
+    SetUpPipe(ctx, &ctx->HpPipe, &ctx->HpPipeStatus, OSOF_HEADSET_PCM, SOF_IPC_STREAM_PLAYBACK, "headphone");
+    SetUpPipe(ctx, &ctx->HsMicPipe, &ctx->HsMicPipeStatus, OSOF_HEADSET_PCM, SOF_IPC_STREAM_CAPTURE,
+              "headset mic");
+    SetUpPipe(ctx, &ctx->DmicPipe, &ctx->DmicPipeStatus, OSOF_DMIC_PCM, SOF_IPC_STREAM_CAPTURE, "internal mic");
 }
 
 // ---------------------------------------------------------------------------
@@ -564,20 +612,26 @@ static int StreamIpc(POSOF_CONTEXT ctx, uint32_t cmd, uint32_t comp_id)
 }
 
 // ---------------------------------------------------------------------------
-// Speaker stream backend for the WaveRT miniport (opensof_stream.h)
+// Stream backend for the WaveRT miniports (opensof_stream.h)
+//
+// One render stream and one capture stream at a time. Each is bound to the
+// pipeline its route picks (speakers or headphones; internal or headset
+// mic) and moves to another pipeline when the jack changes.
 // ---------------------------------------------------------------------------
 
 struct _OSOF_STREAM {
     POSOF_CONTEXT Ctx;
-    HANDLE Hda;          // bus host DMA stream
+    BOOLEAN Capture;
+    struct sof_pipe *Pipe;  // pipeline the stream is bound to
+    HANDLE Hda;             // bus host DMA stream
     UINT8 Tag;
     PHYSICAL_ADDRESS Pa;
     ULONG Size;
-    BOOLEAN HaveBuffer;  // BDL programmed + PCM_PARAMS accepted
+    BOOLEAN HaveBuffer;     // BDL programmed + PCM_PARAMS accepted
     BOOLEAN DmaRunning;
-    BOOLEAN FwStarted;   // TRIG_START sent and not yet stopped
+    BOOLEAN FwStarted;      // TRIG_START sent and not yet stopped
     BOOLEAN AmpOn;
-    BOOLEAN Dead;        // hardware went away under us
+    BOOLEAN Dead;           // hardware went away under us
     KSSTATE State;
 };
 
@@ -595,6 +649,32 @@ static void StreamNote(POSOF_STREAM s, int err)
 {
     if (err < 0)
         s->Ctx->StreamLastError = err;
+}
+
+static const char *PipeName(POSOF_CONTEXT ctx, const struct sof_pipe *p)
+{
+    if (p == &ctx->SpkPipe) return "speakers";
+    if (p == &ctx->HpPipe) return "headphones";
+    if (p == &ctx->HsMicPipe) return "headset mic";
+    if (p == &ctx->DmicPipe) return "internal mic";
+    return "none";
+}
+
+// Which pipeline a stream should use right now.
+static struct sof_pipe *RouteFor(POSOF_CONTEXT ctx, BOOLEAN capture)
+{
+    if (!capture) {
+        if ((ctx->JackType & OSOF_JACK_HEADPHONE) && ctx->HpPipe.complete)
+            return &ctx->HpPipe;
+        if (ctx->SpkPipe.complete)
+            return &ctx->SpkPipe;
+        return ctx->HpPipe.complete ? &ctx->HpPipe : NULL;
+    }
+    if ((ctx->JackType & OSOF_JACK_MICROPHONE) && ctx->HsMicPipe.complete)
+        return &ctx->HsMicPipe;
+    if (ctx->DmicPipe.complete)
+        return &ctx->DmicPipe;
+    return ctx->HsMicPipe.complete ? &ctx->HsMicPipe : NULL;
 }
 
 // PrepareDSP + BDL + PCM_PARAMS for the current buffer. Lock held.
@@ -622,24 +702,24 @@ static int StreamProgram(POSOF_STREAM s)
     RtlZeroMemory(&pp, sizeof(pp));
     pp.hdr.size = sizeof(pp);
     pp.hdr.cmd = SOF_IPC_GLB_STREAM_MSG | SOF_IPC_STREAM_PCM_PARAMS;
-    pp.comp_id = ctx->SpkPipe.host_comp_id;
+    pp.comp_id = s->Pipe->host_comp_id;
     pp.params.hdr.size = sizeof(pp.params);
     pp.params.buffer.pages = (s->Size + PAGE_SIZE - 1) / PAGE_SIZE;
     pp.params.buffer.size = s->Size;
-    pp.params.direction = SOF_IPC_STREAM_PLAYBACK;
+    pp.params.direction = s->Capture ? SOF_IPC_STREAM_CAPTURE : SOF_IPC_STREAM_PLAYBACK;
     pp.params.frame_fmt = SOF_IPC_FRAME_S16_LE;
     pp.params.buffer_fmt = SOF_IPC_BUFFER_INTERLEAVED;
-    pp.params.rate = OSOF_SPK_RATE;
+    pp.params.rate = OSOF_RATE;
     pp.params.stream_tag = s->Tag;
-    pp.params.channels = OSOF_SPK_CHANNELS;
-    pp.params.sample_valid_bytes = OSOF_SPK_BITS / 8;
-    pp.params.sample_container_bytes = OSOF_SPK_BITS / 8;
+    pp.params.channels = OSOF_CHANNELS;
+    pp.params.sample_valid_bytes = OSOF_BITS / 8;
+    pp.params.sample_container_bytes = OSOF_BITS / 8;
     pp.params.host_period_bytes = half;
     pp.params.no_stream_position = 1;
     struct sof_ipc_pcm_params_reply rep;
     RtlZeroMemory(&rep, sizeof(rep));
     int ret = sof_ipc3_tx(&ctx->Dsp, &pp, sizeof(pp), &rep, sizeof(rep), 100000);
-    Logf(ctx, "stream: PCM_PARAMS tag %u size %u -> %d", s->Tag, s->Size, ret);
+    Logf(ctx, "stream: PCM_PARAMS %s tag %u size %u -> %d", PipeName(ctx, s->Pipe), s->Tag, s->Size, ret);
     if (ret < 0) {
         ctx->Bus.CleanupDSP(ctx->Bus.Context, s->Hda);
         return ret;
@@ -654,7 +734,7 @@ static void StreamUnprogram(POSOF_STREAM s)
     POSOF_CONTEXT ctx = s->Ctx;
     if (!s->HaveBuffer)
         return;
-    StreamNote(s, StreamIpc(ctx, SOF_IPC_STREAM_PCM_FREE, ctx->SpkPipe.host_comp_id));
+    StreamNote(s, StreamIpc(ctx, SOF_IPC_STREAM_PCM_FREE, s->Pipe->host_comp_id));
     ctx->Bus.CleanupDSP(ctx->Bus.Context, s->Hda);
     s->HaveBuffer = FALSE;
 }
@@ -664,7 +744,7 @@ static void StreamHalt(POSOF_STREAM s)
 {
     POSOF_CONTEXT ctx = s->Ctx;
     if (s->FwStarted) {
-        StreamNote(s, StreamIpc(ctx, SOF_IPC_STREAM_TRIG_STOP, ctx->SpkPipe.host_comp_id));
+        StreamNote(s, StreamIpc(ctx, SOF_IPC_STREAM_TRIG_STOP, s->Pipe->host_comp_id));
         s->FwStarted = FALSE;
     }
     if (s->DmaRunning) {
@@ -677,7 +757,51 @@ static void StreamHalt(POSOF_STREAM s)
     }
 }
 
-NTSTATUS OsofStreamOpen(PVOID adapter, POSOF_STREAM *out)
+// Start (or resume) moving data. Lock held, buffer programmed.
+static int StreamRun(POSOF_STREAM s)
+{
+    POSOF_CONTEXT ctx = s->Ctx;
+    if (!s->AmpOn && s->Pipe == &ctx->SpkPipe) {
+        CsAudioNotify(ctx, CsEpSpeaker, CsEpStart);
+        s->AmpOn = TRUE;
+    }
+    // host DMA first, then the firmware (as Linux does for both directions)
+    ctx->Bus.TriggerDSP(ctx->Bus.Context, s->Hda, TRUE);
+    s->DmaRunning = TRUE;
+    if (s->FwStarted)
+        return StreamIpc(ctx, SOF_IPC_STREAM_TRIG_RELEASE, s->Pipe->host_comp_id);
+    int ret = StreamIpc(ctx, SOF_IPC_STREAM_TRIG_START, s->Pipe->host_comp_id);
+    if (ret == SOF_OK) {
+        s->FwStarted = TRUE;
+        if (s->Capture)
+            ctx->CaptureStarts++;
+        else
+            ctx->StreamStarts++;
+    }
+    return ret;
+}
+
+// Move a stream to the pipeline its route wants now. Lock held.
+static void StreamReroute(POSOF_STREAM s)
+{
+    POSOF_CONTEXT ctx = s->Ctx;
+    struct sof_pipe *to = RouteFor(ctx, s->Capture);
+    if (s->Dead || !to || to == s->Pipe)
+        return;
+    Logf(ctx, "stream: %s -> %s (state %d)", PipeName(ctx, s->Pipe), PipeName(ctx, to), s->State);
+    BOOLEAN hadBuffer = s->HaveBuffer;
+    StreamHalt(s);
+    StreamUnprogram(s);
+    s->Pipe = to;
+    int ret = SOF_OK;
+    if (hadBuffer)
+        ret = StreamProgram(s);
+    if (ret == SOF_OK && hadBuffer && s->State == KSSTATE_RUN)
+        ret = StreamRun(s);
+    StreamNote(s, ret);
+}
+
+NTSTATUS OsofStreamOpen(PVOID adapter, BOOLEAN capture, POSOF_STREAM *out)
 {
     POSOF_CONTEXT ctx = (POSOF_CONTEXT)adapter;
     *out = NULL;
@@ -685,24 +809,31 @@ NTSTATUS OsofStreamOpen(PVOID adapter, POSOF_STREAM *out)
     if (!s)
         return STATUS_INSUFFICIENT_RESOURCES;
     s->Ctx = ctx;
+    s->Capture = capture;
     s->State = KSSTATE_STOP;
 
     LockIpc(ctx);
+    POSOF_STREAM *slot = capture ? &ctx->ActiveCapture : &ctx->ActiveRender;
     NTSTATUS status = STATUS_DEVICE_NOT_READY;
-    if (ctx->HaveBus && ctx->Dsp.booted && ctx->SpkPipe.complete && !ctx->ActiveStream) {
+    s->Pipe = RouteFor(ctx, capture);
+    if (*slot) {
+        status = STATUS_DEVICE_BUSY;
+    } else if (ctx->HaveBus && ctx->Dsp.booted && s->Pipe) {
         HDAUDIO_STREAM_FORMAT fmt;
         RtlZeroMemory(&fmt, sizeof(fmt));
-        fmt.SampleRate = OSOF_SPK_RATE;
-        fmt.ValidBitsPerSample = OSOF_SPK_BITS;
-        fmt.ContainerSize = OSOF_SPK_BITS;
-        fmt.NumberOfChannels = OSOF_SPK_CHANNELS;
-        status = ctx->Bus.GetRenderStream(ctx->Bus.Context, fmt, &s->Hda, &s->Tag);
+        fmt.SampleRate = OSOF_RATE;
+        fmt.ValidBitsPerSample = OSOF_BITS;
+        fmt.ContainerSize = OSOF_BITS;
+        fmt.NumberOfChannels = OSOF_CHANNELS;
+        if (capture)
+            status = ctx->Bus.GetCaptureStream(ctx->Bus.Context, fmt, &s->Hda, &s->Tag);
+        else
+            status = ctx->Bus.GetRenderStream(ctx->Bus.Context, fmt, &s->Hda, &s->Tag);
         if (NT_SUCCESS(status))
-            ctx->ActiveStream = s;
-    } else if (ctx->ActiveStream) {
-        status = STATUS_DEVICE_BUSY;
+            *slot = s;
     }
-    Logf(ctx, "stream: open -> %08x (tag %u)", status, s->Tag);
+    Logf(ctx, "stream: open %s %s -> %08x (tag %u)", capture ? "capture" : "render", PipeName(ctx, s->Pipe),
+         status, s->Tag);
     UnlockIpc(ctx);
 
     if (!NT_SUCCESS(status)) {
@@ -743,7 +874,6 @@ void OsofStreamClearBuffer(POSOF_STREAM s)
 NTSTATUS OsofStreamSetState(POSOF_STREAM s, KSSTATE state)
 {
     POSOF_CONTEXT ctx = s->Ctx;
-    uint32_t host = ctx->SpkPipe.host_comp_id;
     int ret = SOF_OK;
 
     LockIpc(ctx);
@@ -753,32 +883,13 @@ NTSTATUS OsofStreamSetState(POSOF_STREAM s, KSSTATE state)
     }
     switch (state) {
     case KSSTATE_RUN:
-        if (!s->HaveBuffer) {
-            ret = SOF_ERR_INVAL;
-            break;
-        }
-        if (!s->AmpOn) {
-            CsAudioNotify(ctx, CsEpSpeaker, CsEpStart);
-            s->AmpOn = TRUE;
-        }
-        // playback: host DMA first, then the firmware
-        ctx->Bus.TriggerDSP(ctx->Bus.Context, s->Hda, TRUE);
-        s->DmaRunning = TRUE;
-        if (!s->FwStarted) {
-            ret = StreamIpc(ctx, SOF_IPC_STREAM_TRIG_START, host);
-            if (ret == SOF_OK) {
-                s->FwStarted = TRUE;
-                ctx->StreamStarts++;
-            }
-        } else {
-            ret = StreamIpc(ctx, SOF_IPC_STREAM_TRIG_RELEASE, host);
-        }
+        ret = s->HaveBuffer ? StreamRun(s) : SOF_ERR_INVAL;
         break;
 
     case KSSTATE_PAUSE:
-        if (s->State == KSSTATE_RUN) {
+        if (s->State == KSSTATE_RUN && s->FwStarted) {
             // firmware first, then the host DMA
-            ret = StreamIpc(ctx, SOF_IPC_STREAM_TRIG_PAUSE, host);
+            ret = StreamIpc(ctx, SOF_IPC_STREAM_TRIG_PAUSE, s->Pipe->host_comp_id);
             ctx->Bus.TriggerDSP(ctx->Bus.Context, s->Hda, FALSE);
             s->DmaRunning = FALSE;
         }
@@ -833,18 +944,48 @@ void OsofStreamClose(POSOF_STREAM s)
     POSOF_CONTEXT ctx = s->Ctx;
     LockIpc(ctx);
     StreamRelease(s);
-    if (ctx->ActiveStream == s)
-        ctx->ActiveStream = NULL;
-    Logf(ctx, "stream: closed (starts so far %u, last error %d)", ctx->StreamStarts, ctx->StreamLastError);
+    if (ctx->ActiveRender == s)
+        ctx->ActiveRender = NULL;
+    if (ctx->ActiveCapture == s)
+        ctx->ActiveCapture = NULL;
+    Logf(ctx, "stream: closed %s (starts so far %u/%u, last error %d)", s->Capture ? "capture" : "render",
+         ctx->StreamStarts, ctx->CaptureStarts, ctx->StreamLastError);
     UnlockIpc(ctx);
     WriteDiagnostics(ctx, ctx->BootStatus);
     ExFreePoolWithTag(s, OSOF_POOL_TAG);
 }
 
+// ---------------------------------------------------------------------------
+// Jack
+// ---------------------------------------------------------------------------
+
+static void JackLog(PVOID c, const char *line)
+{
+    LogLine((POSOF_CONTEXT)c, line);
+}
+
+static void JackChanged(PVOID c, ULONG type)
+{
+    POSOF_CONTEXT ctx = (POSOF_CONTEXT)c;
+    LockIpc(ctx);
+    ctx->JackType = type;
+    ctx->JackEvents++;
+    if (ctx->ActiveRender)
+        StreamReroute(ctx->ActiveRender);
+    if (ctx->ActiveCapture)
+        StreamReroute(ctx->ActiveCapture);
+    UnlockIpc(ctx);
+    WriteDiagnostics(ctx, ctx->BootStatus);
+}
+
 static void FreeTopology(POSOF_CONTEXT ctx)
 {
-    if (ctx->SpkPipe.pipeline_created && ctx->Dsp.booted)
-        sof_pipe_free(&ctx->SpkPipe, PipeSend, ctx);
+    if (ctx->Dsp.booted) {
+        struct sof_pipe *pipes[] = {&ctx->DmicPipe, &ctx->HsMicPipe, &ctx->HpPipe, &ctx->SpkPipe};
+        for (ULONG i = 0; i < ARRAYSIZE(pipes); i++)
+            if (pipes[i]->pipeline_created)
+                sof_pipe_free(pipes[i], PipeSend, ctx);
+    }
     if (ctx->Tplg) {
         ExFreePoolWithTag(ctx->Tplg, OSOF_POOL_TAG);
         ctx->Tplg = NULL;
@@ -947,18 +1088,22 @@ static NTSTATUS BootDsp(POSOF_CONTEXT ctx)
     ctx->IpcPing = sof_ipc3_tx(&ctx->Dsp, &ping, sizeof(ping), &reply, sizeof(reply), 100000);
     Logf(ctx, "IPC ping: result %d, reply cmd %08x size %u", ctx->IpcPing, reply.hdr.cmd, reply.hdr.size);
 
-    SetUpSpeakerPipeline(ctx);
+    SetUpPipelines(ctx);
     return STATUS_SUCCESS;
 }
 
 static void StopDsp(POSOF_CONTEXT ctx)
 {
-    if (ctx->ActiveStream) {
-        LockIpc(ctx);
-        if (ctx->ActiveStream)
-            StreamRelease(ctx->ActiveStream);
-        UnlockIpc(ctx);
+    if (ctx->Jack) {
+        OsofJackStop(ctx->Jack);
+        ctx->Jack = NULL;
     }
+    LockIpc(ctx);
+    if (ctx->ActiveRender)
+        StreamRelease(ctx->ActiveRender);
+    if (ctx->ActiveCapture)
+        StreamRelease(ctx->ActiveCapture);
+    UnlockIpc(ctx);
     FreeTopology(ctx);
     if (!ctx->HaveBus)
         return;
@@ -985,19 +1130,38 @@ static NTSTATUS StartDevice(PDEVICE_OBJECT DeviceObject, PIRP Irp, PRESOURCELIST
     ctx->IpcPing = OSOF_NOT_RUN;
     ctx->TplgStatus = OSOF_NOT_RUN;
     ctx->SpkPipeStatus = OSOF_NOT_RUN;
+    ctx->HpPipeStatus = OSOF_NOT_RUN;
+    ctx->HsMicPipeStatus = OSOF_NOT_RUN;
+    ctx->DmicPipeStatus = OSOF_NOT_RUN;
     ctx->EndpointStatus = OSOF_NOT_RUN;
+    if (!ctx->EndpointsInstalled)
+        ctx->CaptureEndpointStatus = OSOF_NOT_RUN;
     ctx->StreamStarts = 0;
+    ctx->CaptureStarts = 0;
     ctx->StreamLastError = 0;
+    ctx->JackType = 0;
+    ctx->JackEvents = 0;
     RtlZeroMemory(&ctx->SpkPipe, sizeof(ctx->SpkPipe));
+    RtlZeroMemory(&ctx->HpPipe, sizeof(ctx->HpPipe));
+    RtlZeroMemory(&ctx->HsMicPipe, sizeof(ctx->HsMicPipe));
+    RtlZeroMemory(&ctx->DmicPipe, sizeof(ctx->DmicPipe));
     Logf(ctx, "OpenSOF Audio " OSOF_VERSION " starting");
 
     NTSTATUS bootStatus = BootDsp(ctx);
     ctx->BootStatus = bootStatus;
 
-    if (NT_SUCCESS(bootStatus) && ctx->SpkPipeStatus == SOF_OK && !ctx->EndpointsInstalled) {
-        ctx->EndpointStatus = OsofInstallSubdevices(DeviceObject, Irp, ResourceList, ctx);
+    BOOLEAN haveRender = ctx->SpkPipeStatus == SOF_OK || ctx->HpPipeStatus == SOF_OK;
+    BOOLEAN haveCapture = ctx->DmicPipeStatus == SOF_OK || ctx->HsMicPipeStatus == SOF_OK;
+    if (NT_SUCCESS(bootStatus) && haveRender && !ctx->EndpointsInstalled) {
+        NTSTATUS capStatus;
+        ctx->EndpointStatus = OsofInstallSubdevices(DeviceObject, Irp, ResourceList, ctx, haveCapture, &capStatus);
         ctx->EndpointsInstalled = NT_SUCCESS(ctx->EndpointStatus);
-        Logf(ctx, "Speakers endpoint: %08x", ctx->EndpointStatus);
+        ctx->CaptureEndpointStatus = capStatus;
+        Logf(ctx, "render endpoint: %08x, capture endpoint: %08x", ctx->EndpointStatus, capStatus);
+    }
+    if (NT_SUCCESS(bootStatus) && (ctx->HpPipeStatus == SOF_OK || ctx->HsMicPipeStatus == SOF_OK)) {
+        NTSTATUS js = OsofJackStart(DeviceObject->DriverObject, JackChanged, JackLog, ctx, &ctx->Jack);
+        Logf(ctx, "jack detection: %08x", js);
     }
     WriteDiagnostics(ctx, bootStatus);
 
@@ -1022,7 +1186,7 @@ static NTSTATUS AddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT PhysicalDe
 {
     PAGED_CODE();
     NTSTATUS status = PcAddAdapterDevice(DriverObject, PhysicalDeviceObject, (PCPFNSTARTDEVICE)StartDevice,
-                                         4, PORT_CLASS_DEVICE_EXTENSION_SIZE + sizeof(OSOF_CONTEXT));
+                                         6, PORT_CLASS_DEVICE_EXTENSION_SIZE + sizeof(OSOF_CONTEXT));
     if (!NT_SUCCESS(status))
         return status;
 
@@ -1037,6 +1201,7 @@ static NTSTATUS AddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT PhysicalDe
     RtlZeroMemory(ctx, sizeof(*ctx));
     ctx->Pdo = PhysicalDeviceObject;
     KeInitializeMutex(&ctx->IpcLock, 0);
+    KeInitializeSpinLock(&ctx->LogLock);
     return STATUS_SUCCESS;
 }
 

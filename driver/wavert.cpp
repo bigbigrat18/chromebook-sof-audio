@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: BSD-3-Clause
 //
-// PortCls WaveRT + topology miniports for the speaker endpoint.
+// PortCls WaveRT + topology miniports.
 //
-//   Wave filter:      [0] render sink pin (48 kHz, 16-bit, stereo PCM)
-//                      -> [1] bridge pin
-//   Topology filter:  [0] bridge pin -> [1] bridge pin, category Speaker
+// Render ("Speakers"):
+//   Wave:      [0] render sink pin (48 kHz, 16-bit, stereo PCM) -> [1] bridge
+//   Topology:  [0] bridge -> [1] bridge, category Speaker
+//   wave pin 1 is physically connected to topology pin 0.
+// Capture ("Microphone"):
+//   Topology:  [0] bridge, category Microphone -> [1] bridge
+//   Wave:      [0] bridge -> [1] capture sink pin (48 kHz, 16-bit, stereo)
+//   topology pin 1 is physically connected to wave pin 0.
 //
-// The wave bridge pin is physically connected to topology pin 0, which is
-// what makes Windows build a "Speakers" render endpoint. All DSP work goes
-// through opensof_stream.h.
+// Each direction is one endpoint; the driver moves it between pipelines
+// (speakers/headphones, internal/headset mic) when the jack changes. All
+// DSP work goes through opensof_stream.h.
 
 #include <ntddk.h>
 #include <portcls.h>
@@ -41,6 +46,12 @@ template <class T, class A> static T *OsofNew(A arg)
     return mem ? new (mem, OsofNewTag{}) T(arg) : NULL;
 }
 
+template <class T, class A, class B> static T *OsofNew(A a, B b)
+{
+    void *mem = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(T), OSOF_RT_TAG);
+    return mem ? new (mem, OsofNewTag{}) T(a, b) : NULL;
+}
+
 template <class T> static void OsofDelete(T *p)
 {
     p->~T();
@@ -55,11 +66,11 @@ static KSDATARANGE_AUDIO g_StreamRanges[] = {
     {
         {sizeof(KSDATARANGE_AUDIO), 0, 0, 0, STATICGUIDOF(KSDATAFORMAT_TYPE_AUDIO),
          STATICGUIDOF(KSDATAFORMAT_SUBTYPE_PCM), STATICGUIDOF(KSDATAFORMAT_SPECIFIER_WAVEFORMATEX)},
-        OSOF_SPK_CHANNELS,
-        OSOF_SPK_BITS,
-        OSOF_SPK_BITS,
-        OSOF_SPK_RATE,
-        OSOF_SPK_RATE,
+        OSOF_CHANNELS,
+        OSOF_BITS,
+        OSOF_BITS,
+        OSOF_RATE,
+        OSOF_RATE,
     },
 };
 static PKSDATARANGE g_StreamRangePtrs[] = {PKSDATARANGE(&g_StreamRanges[0])};
@@ -109,6 +120,40 @@ static PCFILTER_DESCRIPTOR g_TopoFilter = {
     sizeof(PCNODE_DESCRIPTOR), 0, NULL, SIZEOF_ARRAY(g_TopoConnections), g_TopoConnections,
     SIZEOF_ARRAY(g_TopoCategories), g_TopoCategories};
 
+// --- capture ---
+
+static PCPIN_DESCRIPTOR g_WaveCapPins[] = {
+    // 0: bridge from the topology filter
+    {0, 0, 0, NULL,
+     {0, NULL, 0, NULL, SIZEOF_ARRAY(g_BridgeRangePtrs), g_BridgeRangePtrs, KSPIN_DATAFLOW_IN,
+      KSPIN_COMMUNICATION_NONE, &KSCATEGORY_AUDIO, NULL, 0}},
+    // 1: capture stream to the audio engine
+    {1, 1, 0, NULL,
+     {0, NULL, 0, NULL, SIZEOF_ARRAY(g_StreamRangePtrs), g_StreamRangePtrs, KSPIN_DATAFLOW_OUT,
+      KSPIN_COMMUNICATION_SINK, &KSCATEGORY_AUDIO, NULL, 0}},
+};
+static GUID g_WaveCapCategories[] = {
+    STATICGUIDOF(KSCATEGORY_AUDIO), STATICGUIDOF(KSCATEGORY_CAPTURE), STATICGUIDOF(KSCATEGORY_REALTIME)};
+static PCFILTER_DESCRIPTOR g_WaveCapFilter = {
+    0, NULL, sizeof(PCPIN_DESCRIPTOR), SIZEOF_ARRAY(g_WaveCapPins), g_WaveCapPins,
+    sizeof(PCNODE_DESCRIPTOR), 0, NULL, SIZEOF_ARRAY(g_WaveConnections), g_WaveConnections,
+    SIZEOF_ARRAY(g_WaveCapCategories), g_WaveCapCategories};
+
+static PCPIN_DESCRIPTOR g_TopoCapPins[] = {
+    // 0: the microphones
+    {0, 0, 0, NULL,
+     {0, NULL, 0, NULL, SIZEOF_ARRAY(g_BridgeRangePtrs), g_BridgeRangePtrs, KSPIN_DATAFLOW_IN,
+      KSPIN_COMMUNICATION_NONE, &KSNODETYPE_MICROPHONE, NULL, 0}},
+    // 1: bridge to the wave filter
+    {0, 0, 0, NULL,
+     {0, NULL, 0, NULL, SIZEOF_ARRAY(g_BridgeRangePtrs), g_BridgeRangePtrs, KSPIN_DATAFLOW_OUT,
+      KSPIN_COMMUNICATION_NONE, &KSCATEGORY_AUDIO, NULL, 0}},
+};
+static PCFILTER_DESCRIPTOR g_TopoCapFilter = {
+    0, NULL, sizeof(PCPIN_DESCRIPTOR), SIZEOF_ARRAY(g_TopoCapPins), g_TopoCapPins,
+    sizeof(PCNODE_DESCRIPTOR), 0, NULL, SIZEOF_ARRAY(g_TopoConnections), g_TopoConnections,
+    SIZEOF_ARRAY(g_TopoCategories), g_TopoCategories};
+
 // Is this the one format we play?
 static BOOLEAN FormatSupported(PKSDATAFORMAT f)
 {
@@ -122,13 +167,13 @@ static BOOLEAN FormatSupported(PKSDATAFORMAT f)
             return FALSE;
         PWAVEFORMATEXTENSIBLE ext = (PWAVEFORMATEXTENSIBLE)wfx;
         if (!IsEqualGUIDAligned(ext->SubFormat, KSDATAFORMAT_SUBTYPE_PCM) ||
-            ext->Samples.wValidBitsPerSample != OSOF_SPK_BITS)
+            ext->Samples.wValidBitsPerSample != OSOF_BITS)
             return FALSE;
     } else if (wfx->wFormatTag != WAVE_FORMAT_PCM) {
         return FALSE;
     }
-    return wfx->nChannels == OSOF_SPK_CHANNELS && wfx->nSamplesPerSec == OSOF_SPK_RATE &&
-           wfx->wBitsPerSample == OSOF_SPK_BITS;
+    return wfx->nChannels == OSOF_CHANNELS && wfx->nSamplesPerSec == OSOF_RATE &&
+           wfx->wBitsPerSample == OSOF_BITS;
 }
 
 // ---------------------------------------------------------------------------
@@ -256,7 +301,7 @@ private:
 class COsofWave : public IMiniportWaveRT
 {
 public:
-    explicit COsofWave(PVOID adapter) : m_Ref(1), m_Adapter(adapter) {}
+    COsofWave(PVOID adapter, BOOLEAN capture) : m_Ref(1), m_Adapter(adapter), m_Capture(capture) {}
 
     STDMETHODIMP_(NTSTATUS) QueryInterface(REFIID riid, PVOID *ppv)
     {
@@ -280,7 +325,7 @@ public:
 
     STDMETHODIMP_(NTSTATUS) GetDescription(PPCFILTER_DESCRIPTOR *Description)
     {
-        *Description = &g_WaveFilter;
+        *Description = m_Capture ? &g_WaveCapFilter : &g_WaveFilter;
         return STATUS_SUCCESS;
     }
 
@@ -309,13 +354,13 @@ public:
                                       BOOLEAN Capture, PKSDATAFORMAT DataFormat)
     {
         *Stream = NULL;
-        if (Pin != 0 || Capture)
+        if (Pin != (m_Capture ? 1u : 0u) || Capture != m_Capture)
             return STATUS_INVALID_PARAMETER;
         if (!FormatSupported(DataFormat))
             return STATUS_NO_MATCH;
 
         POSOF_STREAM s = NULL;
-        NTSTATUS status = OsofStreamOpen(m_Adapter, &s);
+        NTSTATUS status = OsofStreamOpen(m_Adapter, m_Capture, &s);
         if (!NT_SUCCESS(status))
             return status;
         COsofStream *obj = OsofNew<COsofStream>(s);
@@ -345,6 +390,7 @@ public:
 private:
     LONG m_Ref;
     PVOID m_Adapter;
+    BOOLEAN m_Capture;
 };
 
 // ---------------------------------------------------------------------------
@@ -354,7 +400,7 @@ private:
 class COsofTopo : public IMiniportTopology
 {
 public:
-    explicit COsofTopo(PVOID adapter) : m_Ref(1) { UNREFERENCED_PARAMETER(adapter); }
+    COsofTopo(PVOID adapter, BOOLEAN capture) : m_Ref(1), m_Capture(capture) { UNREFERENCED_PARAMETER(adapter); }
 
     STDMETHODIMP_(NTSTATUS) QueryInterface(REFIID riid, PVOID *ppv)
     {
@@ -378,7 +424,7 @@ public:
 
     STDMETHODIMP_(NTSTATUS) GetDescription(PPCFILTER_DESCRIPTOR *Description)
     {
-        *Description = &g_TopoFilter;
+        *Description = m_Capture ? &g_TopoCapFilter : &g_TopoFilter;
         return STATUS_SUCCESS;
     }
 
@@ -407,6 +453,7 @@ public:
 
 private:
     LONG m_Ref;
+    BOOLEAN m_Capture;
 };
 
 // ---------------------------------------------------------------------------
@@ -431,30 +478,33 @@ static NTSTATUS InstallSubdevice(PDEVICE_OBJECT DeviceObject, PIRP Irp, PRESOURC
     return STATUS_SUCCESS;
 }
 
-NTSTATUS OsofInstallSubdevices(PDEVICE_OBJECT DeviceObject, PIRP Irp, PRESOURCELIST ResourceList,
-                               PVOID adapter)
+// One wave + topology pair, physically connected.
+static NTSTATUS InstallPair(PDEVICE_OBJECT DeviceObject, PIRP Irp, PRESOURCELIST ResourceList, PVOID adapter,
+                            BOOLEAN capture)
 {
     PUNKNOWN wavePort = NULL, topoPort = NULL;
     NTSTATUS status;
 
-    COsofTopo *topo = OsofNew<COsofTopo>(adapter);
-    COsofWave *wave = OsofNew<COsofWave>(adapter);
+    COsofTopo *topo = OsofNew<COsofTopo>(adapter, capture);
+    COsofWave *wave = OsofNew<COsofWave>(adapter, capture);
     if (!topo || !wave) {
         status = STATUS_INSUFFICIENT_RESOURCES;
         goto out;
     }
 
-    status = InstallSubdevice(DeviceObject, Irp, ResourceList, L"Topology", CLSID_PortTopology,
-                              PUNKNOWN(PMINIPORTTOPOLOGY(topo)), &topoPort);
+    status = InstallSubdevice(DeviceObject, Irp, ResourceList, capture ? L"TopologyCapture" : L"Topology",
+                              CLSID_PortTopology, PUNKNOWN(PMINIPORTTOPOLOGY(topo)), &topoPort);
     if (!NT_SUCCESS(status))
         goto out;
-    status = InstallSubdevice(DeviceObject, Irp, ResourceList, L"Wave", CLSID_PortWaveRT,
-                              PUNKNOWN(PMINIPORTWAVERT(wave)), &wavePort);
+    status = InstallSubdevice(DeviceObject, Irp, ResourceList, capture ? L"WaveCapture" : L"Wave",
+                              CLSID_PortWaveRT, PUNKNOWN(PMINIPORTWAVERT(wave)), &wavePort);
     if (!NT_SUCCESS(status))
         goto out;
 
-    // wave bridge pin 1 -> topology bridge pin 0
-    status = PcRegisterPhysicalConnection(DeviceObject, wavePort, 1, topoPort, 0);
+    if (capture)  // topology bridge pin 1 -> wave bridge pin 0
+        status = PcRegisterPhysicalConnection(DeviceObject, topoPort, 1, wavePort, 0);
+    else          // wave bridge pin 1 -> topology bridge pin 0
+        status = PcRegisterPhysicalConnection(DeviceObject, wavePort, 1, topoPort, 0);
 
 out:
     if (wavePort)
@@ -465,5 +515,15 @@ out:
         wave->Release();
     if (topo)
         topo->Release();
+    return status;
+}
+
+NTSTATUS OsofInstallSubdevices(PDEVICE_OBJECT DeviceObject, PIRP Irp, PRESOURCELIST ResourceList,
+                               PVOID adapter, BOOLEAN capture, NTSTATUS *captureStatus)
+{
+    *captureStatus = STATUS_NOT_FOUND;
+    NTSTATUS status = InstallPair(DeviceObject, Irp, ResourceList, adapter, FALSE);
+    if (NT_SUCCESS(status) && capture)
+        *captureStatus = InstallPair(DeviceObject, Irp, ResourceList, adapter, TRUE);
     return status;
 }

@@ -50,11 +50,33 @@ foreach ($d in $devs) {
         $txt = switch ($s) { 0 { 'OK' } 1 { 'not run' } default { "failed ($s) - $($p.OpenSofSpeakerPipeFailed)" } }
         Write-Host ("Speaker pipe: {0} ({1} IPCs)" -f $txt, $p.OpenSofSpeakerPipeMsgs)
     }
+    foreach ($pipe in @(@('Headphone pipe', 'OpenSofHeadphonePipe'), @('Headset mic pipe', 'OpenSofHeadsetMicPipe'),
+                        @('Internal mic pipe', 'OpenSofDmicPipe'))) {
+        $v = $p.($pipe[1])
+        if ($null -ne $v) {
+            $s = Get-Signed $v
+            $txt = switch ($s) { 0 { 'OK' } 1 { 'not run' } default { "failed ($s) - see boot log" } }
+            Write-Host ("{0}: {1}" -f $pipe[0], $txt)
+        }
+    }
     if ($null -ne $p.OpenSofEndpoints) {
         $e = Get-Signed $p.OpenSofEndpoints
         $txt = switch ($e) { 0 { 'registered' } 1 { 'not run' } default { ("failed (0x{0:X8})" -f $p.OpenSofEndpoints) } }
-        Write-Host ("Endpoints  : {0}" -f $txt)
-        Write-Host ("Streams    : {0} start(s), last error {1}" -f $p.OpenSofStreamStarts, (Get-Signed $p.OpenSofStreamLastError))
+        Write-Host ("Render endpoint : {0}" -f $txt)
+        if ($null -ne $p.OpenSofCaptureEndpoint) {
+            $c = Get-Signed $p.OpenSofCaptureEndpoint
+            $txt = switch ($c) { 0 { 'registered' } 1 { 'not run' } default { ("failed (0x{0:X8})" -f $p.OpenSofCaptureEndpoint) } }
+            Write-Host ("Capture endpoint: {0}" -f $txt)
+        }
+        Write-Host ("Playback   : {0} start(s), last error {1}" -f $p.OpenSofStreamStarts, (Get-Signed $p.OpenSofStreamLastError))
+        if ($null -ne $p.OpenSofCaptureStarts) {
+            Write-Host ("Recording  : {0} start(s)" -f $p.OpenSofCaptureStarts)
+        }
+    }
+    if ($null -ne $p.OpenSofJackDevice) {
+        $jack = switch ([int]$p.OpenSofJackType) { 0 { 'nothing plugged in' } 3 { 'headset plugged in' } default { "type $($p.OpenSofJackType)" } }
+        $dev = if ($p.OpenSofJackDevice -eq 1) { 'DA7219 found' } else { 'DA7219 HID not found' }
+        Write-Host ("Jack       : {0} ({1}, {2} event(s))" -f $jack, $dev, $p.OpenSofJackEvents)
     }
     Get-PnpDevice -Class AudioEndpoint -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'OK' } |
         ForEach-Object { Write-Host ("Endpoint   : {0}" -f $_.FriendlyName) }

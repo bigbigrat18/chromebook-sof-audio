@@ -216,6 +216,32 @@ static void test_headset_pipelines(const sof_tplg *t) {
     CHECK(host.direction == SOF_IPC_STREAM_CAPTURE);
 }
 
+static void test_dmic_pipeline(const sof_tplg *t) {
+    Recorder rec;
+    sof_pipe p;
+    CHECK(sof_pipe_setup_pcm(&p, t, 99, SOF_IPC_STREAM_CAPTURE, 2, rec_send, &rec) == 0);
+    CHECK(p.pipeline_id == 4 && p.dai_type == SOF_DAI_INTEL_DMIC && p.dai_index == 0);
+    const sof_ipc_dai_config *cfg = nullptr;
+    for (auto &m : rec.msgs)
+        if (cmd_of(m) == (SOF_IPC_GLB_DAI_MSG | SOF_IPC_DAI_CONFIG))
+            cfg = reinterpret_cast<const sof_ipc_dai_config *>(m.data());
+    CHECK(cfg != nullptr);
+    if (cfg) {
+        CHECK(cfg->hdr.size == SOF_IPC_DAI_CONFIG_SIZE);
+        CHECK(cfg->type == SOF_DAI_INTEL_DMIC && cfg->dai_index == 0);
+        const sof_ipc_dai_dmic_params &d = cfg->dmic;
+        CHECK(d.driver_ipc_version == 1);
+        CHECK(d.pdmclk_min == 2400000 && d.pdmclk_max == 4800000);
+        CHECK(d.duty_min == 40 && d.duty_max == 60);
+        CHECK(d.fifo_fs == 48000 && d.fifo_bits == 32);
+        CHECK(d.num_pdm_active == 2 && d.unmute_ramp_time == 400);
+        CHECK(d.pdm[0].id == 0 && d.pdm[0].enable_mic_a == 1 && d.pdm[0].enable_mic_b == 1);
+        CHECK(d.pdm[1].id == 1 && d.pdm[1].enable_mic_a == 1 && d.pdm[1].enable_mic_b == 1);
+        CHECK(d.pdm[2].id == 0 && d.pdm[2].enable_mic_a == 0);
+    }
+    CHECK(p.complete);
+}
+
 static void test_errors(const sof_tplg *t) {
     Recorder rec;
     sof_pipe p;
@@ -224,10 +250,10 @@ static void test_errors(const sof_tplg *t) {
     CHECK(sof_pipe_setup_pcm(&p, t, 0, SOF_IPC_STREAM_CAPTURE, 2, rec_send, &rec) == SOF_ERR_NODEV);
     CHECK(rec.msgs.empty());
 
-    // DMIC link config isn't implemented yet: must unwind cleanly
-    CHECK(sof_pipe_setup_pcm(&p, t, 99, SOF_IPC_STREAM_CAPTURE, 2, rec_send, &rec) == SOF_ERR_INVAL);
+    // HDMI (HDA link) config isn't implemented: must unwind cleanly
+    CHECK(sof_pipe_setup_pcm(&p, t, 5, SOF_IPC_STREAM_PLAYBACK, 2, rec_send, &rec) == SOF_ERR_INVAL);
     CHECK(p.num_created == 0 && !p.pipeline_created);
-    CHECK(std::strcmp(p.failed_name, "DMIC0.IN") == 0);
+    CHECK(std::strcmp(p.failed_name, "HDA3.OUT") == 0);
 
     // firmware rejects the DAI_CONFIG (7th message): DAI, BUFx2, PGA, host freed + pipe
     rec.msgs.clear();
@@ -280,6 +306,7 @@ int main(int argc, char **argv) {
     test_vol_gain();
     test_speaker_pipeline(t.get());
     test_headset_pipelines(t.get());
+    test_dmic_pipeline(t.get());
     test_errors(t.get());
     test_truncated(file);
 

@@ -84,6 +84,22 @@
 #define SOF_TKN_INTEL_SSP_QUIRKS 504
 #define SOF_TKN_INTEL_SSP_TDM_PADDING_PER_SLOT 505
 #define SOF_TKN_INTEL_SSP_BCLK_DELAY 506
+#define SOF_TKN_INTEL_DMIC_DRIVER_VERSION 600
+#define SOF_TKN_INTEL_DMIC_CLK_MIN 601
+#define SOF_TKN_INTEL_DMIC_CLK_MAX 602
+#define SOF_TKN_INTEL_DMIC_DUTY_MIN 603
+#define SOF_TKN_INTEL_DMIC_DUTY_MAX 604
+#define SOF_TKN_INTEL_DMIC_NUM_PDM_ACTIVE 605
+#define SOF_TKN_INTEL_DMIC_SAMPLE_RATE 608
+#define SOF_TKN_INTEL_DMIC_FIFO_WORD_LENGTH 609
+#define SOF_TKN_INTEL_DMIC_UNMUTE_RAMP_TIME_MS 610
+#define SOF_TKN_INTEL_DMIC_PDM_CTRL_ID 700
+#define SOF_TKN_INTEL_DMIC_PDM_MIC_A_ENABLE 701
+#define SOF_TKN_INTEL_DMIC_PDM_MIC_B_ENABLE 702
+#define SOF_TKN_INTEL_DMIC_PDM_POLARITY_A 703
+#define SOF_TKN_INTEL_DMIC_PDM_POLARITY_B 704
+#define SOF_TKN_INTEL_DMIC_PDM_CLK_EDGE 705
+#define SOF_TKN_INTEL_DMIC_PDM_SKEW 706
 
 // clock provider values in hw_config
 #define SOF_TPLG_BCLK_CP 0  // codec provides bclk
@@ -191,6 +207,10 @@ const struct sof_tplg_link *sof_tplg_find_link(const struct sof_tplg *t, const c
 // Token lookup: first occurrence in any vendor array of the blob.
 // Return SOF_OK, or SOF_ERR_NODEV if the token is not present.
 int sof_tplg_token_u32(const struct sof_tplg_priv *p, uint32_t token, uint32_t *out);
+// The n-th (0-based) vendor array of the blob that contains `token`, as a
+// blob of its own: for objects that repeat, like DMIC PDM controllers.
+int sof_tplg_token_array(const struct sof_tplg_priv *p, uint32_t token, uint32_t n,
+                         struct sof_tplg_priv *out);
 const char *sof_tplg_token_str(const struct sof_tplg_priv *p, uint32_t token);
 const uint8_t *sof_tplg_token_uuid(const struct sof_tplg_priv *p, uint32_t token);
 

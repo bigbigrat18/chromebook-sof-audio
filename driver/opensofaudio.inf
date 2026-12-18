@@ -10,7 +10,7 @@ Signature   = "$WINDOWS NT$"
 Class       = MEDIA
 ClassGuid   = {4d36e96c-e325-11ce-bfc1-08002be10318}
 Provider    = %ProviderName%
-DriverVer   = 12/19/2026,1.0.0.0
+DriverVer   = 12/19/2026,1.1.0.0
 CatalogFile = opensofaudio.cat
 PnpLockdown = 1
 
@@ -44,6 +44,11 @@ AddInterface = %KSCATEGORY_RENDER%,   %KSNAME_Wave%,     OpenSof.I.Wave
 AddInterface = %KSCATEGORY_REALTIME%, %KSNAME_Wave%,     OpenSof.I.Wave
 AddInterface = %KSCATEGORY_AUDIO%,    %KSNAME_Topology%, OpenSof.I.Topo
 AddInterface = %KSCATEGORY_TOPOLOGY%, %KSNAME_Topology%, OpenSof.I.Topo
+AddInterface = %KSCATEGORY_AUDIO%,    %KSNAME_WaveCapture%,     OpenSof.I.WaveCapture
+AddInterface = %KSCATEGORY_CAPTURE%,  %KSNAME_WaveCapture%,     OpenSof.I.WaveCapture
+AddInterface = %KSCATEGORY_REALTIME%, %KSNAME_WaveCapture%,     OpenSof.I.WaveCapture
+AddInterface = %KSCATEGORY_AUDIO%,    %KSNAME_TopologyCapture%, OpenSof.I.TopoCapture
+AddInterface = %KSCATEGORY_TOPOLOGY%, %KSNAME_TopologyCapture%, OpenSof.I.TopoCapture
 
 [OpenSof.I.Wave]
 AddReg = OpenSof.I.Wave.AddReg
@@ -58,6 +63,20 @@ AddReg = OpenSof.I.Topo.AddReg
 [OpenSof.I.Topo.AddReg]
 HKR,,CLSID,,%Proxy.CLSID%
 HKR,,FriendlyName,,%OpenSof.Topo.Name%
+
+[OpenSof.I.WaveCapture]
+AddReg = OpenSof.I.WaveCapture.AddReg
+
+[OpenSof.I.WaveCapture.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%OpenSof.WaveCapture.Name%
+
+[OpenSof.I.TopoCapture]
+AddReg = OpenSof.I.TopoCapture.AddReg
+
+[OpenSof.I.TopoCapture.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%OpenSof.TopoCapture.Name%
 
 [OpenSof.CopySys]
 opensofaudio.sys
@@ -85,10 +104,15 @@ SvcDesc         = "OpenSOF Audio DSP driver"
 
 KSNAME_Wave         = "Wave"
 KSNAME_Topology     = "Topology"
+KSNAME_WaveCapture  = "WaveCapture"
+KSNAME_TopologyCapture = "TopologyCapture"
 OpenSof.Wave.Name   = "OpenSOF Speakers Wave"
 OpenSof.Topo.Name   = "OpenSOF Speakers Topology"
+OpenSof.WaveCapture.Name = "OpenSOF Microphone Wave"
+OpenSof.TopoCapture.Name = "OpenSOF Microphone Topology"
 Proxy.CLSID         = "{17CCA71B-ECD7-11D0-B908-00A0C9223196}"
 KSCATEGORY_AUDIO    = "{6994AD04-93EF-11D0-A3CC-00A0C9223196}"
 KSCATEGORY_RENDER   = "{65E8773E-8F56-11D0-A3B9-00A0C9223196}"
+KSCATEGORY_CAPTURE  = "{65E8773D-8F56-11D0-A3B9-00A0C9223196}"
 KSCATEGORY_REALTIME = "{EB115FFC-10C8-4964-831D-6DCB02E6F23F}"
 KSCATEGORY_TOPOLOGY = "{DDA54A40-1E4C-11D1-A050-405705C10000}"

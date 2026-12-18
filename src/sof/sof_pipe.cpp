@@ -206,6 +206,47 @@ static int build_ssp_config(struct sof_ipc_dai_config *cfg, const struct sof_tpl
     return SOF_OK;
 }
 
+static int build_dmic_config(struct sof_ipc_dai_config *cfg, const struct sof_tplg_link *l)
+{
+    const struct sof_tplg_hw_config *hw = &l->hw_config[0];
+    for (uint32_t i = 0; i < l->num_hw_configs; i++)
+        if (l->hw_config[i].id == l->default_hw_config_id)
+            hw = &l->hw_config[i];
+    cfg->format = (uint16_t)hw->fmt; // Linux passes the link format through as is
+
+    struct sof_ipc_dai_dmic_params *d = &cfg->dmic;
+    d->driver_ipc_version = tok(&l->priv, SOF_TKN_INTEL_DMIC_DRIVER_VERSION, 0);
+    d->pdmclk_min = tok(&l->priv, SOF_TKN_INTEL_DMIC_CLK_MIN, 0);
+    d->pdmclk_max = tok(&l->priv, SOF_TKN_INTEL_DMIC_CLK_MAX, 0);
+    d->fifo_fs = tok(&l->priv, SOF_TKN_INTEL_DMIC_SAMPLE_RATE, 0);
+    d->duty_min = (uint16_t)tok(&l->priv, SOF_TKN_INTEL_DMIC_DUTY_MIN, 0);
+    d->duty_max = (uint16_t)tok(&l->priv, SOF_TKN_INTEL_DMIC_DUTY_MAX, 0);
+    d->num_pdm_active = tok(&l->priv, SOF_TKN_INTEL_DMIC_NUM_PDM_ACTIVE, 0);
+    d->fifo_bits = (uint16_t)tok(&l->priv, SOF_TKN_INTEL_DMIC_FIFO_WORD_LENGTH, 0);
+    d->unmute_ramp_time = tok(&l->priv, SOF_TKN_INTEL_DMIC_UNMUTE_RAMP_TIME_MS, 0);
+
+    if (d->num_pdm_active < 1 || d->num_pdm_active > SOF_DAI_INTEL_DMIC_NUM_CTRL)
+        return SOF_ERR_INVAL;
+    if (d->fifo_fs < 8000 || d->fifo_fs > 96000 || (d->fifo_bits != 16 && d->fifo_bits != 32))
+        return SOF_ERR_INVAL;
+
+    // one vendor array per PDM controller, each led by its controller id
+    for (uint32_t i = 0; i < d->num_pdm_active; i++) {
+        struct sof_tplg_priv a;
+        if (sof_tplg_token_array(&l->priv, SOF_TKN_INTEL_DMIC_PDM_CTRL_ID, i, &a) != SOF_OK)
+            return SOF_ERR_INVAL;
+        struct sof_ipc_dai_dmic_pdm_ctrl *c = &d->pdm[i];
+        c->id = (uint16_t)tok(&a, SOF_TKN_INTEL_DMIC_PDM_CTRL_ID, 0);
+        c->enable_mic_a = (uint16_t)tok(&a, SOF_TKN_INTEL_DMIC_PDM_MIC_A_ENABLE, 0);
+        c->enable_mic_b = (uint16_t)tok(&a, SOF_TKN_INTEL_DMIC_PDM_MIC_B_ENABLE, 0);
+        c->polarity_mic_a = (uint16_t)tok(&a, SOF_TKN_INTEL_DMIC_PDM_POLARITY_A, 0);
+        c->polarity_mic_b = (uint16_t)tok(&a, SOF_TKN_INTEL_DMIC_PDM_POLARITY_B, 0);
+        c->clk_edge = (uint16_t)tok(&a, SOF_TKN_INTEL_DMIC_PDM_CLK_EDGE, 0);
+        c->skew = (uint16_t)tok(&a, SOF_TKN_INTEL_DMIC_PDM_SKEW, 0);
+    }
+    return SOF_OK;
+}
+
 static int build_dai_config(struct sof_pipe *p, const struct sof_tplg *t,
                             const struct sof_tplg_widget *w)
 {
@@ -228,8 +269,10 @@ static int build_dai_config(struct sof_pipe *p, const struct sof_tplg *t,
     switch (cfg->type) {
     case SOF_DAI_INTEL_SSP:
         return build_ssp_config(cfg, l);
+    case SOF_DAI_INTEL_DMIC:
+        return build_dmic_config(cfg, l);
     default:
-        return SOF_ERR_INVAL; // DMIC / HDA links are not handled yet
+        return SOF_ERR_INVAL; // HDA links are not handled yet
     }
 }
 

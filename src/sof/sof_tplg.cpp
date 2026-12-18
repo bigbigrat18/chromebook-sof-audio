@@ -443,6 +443,33 @@ static const uint8_t *find_token(const struct sof_tplg_priv *p, uint32_t token, 
     return 0;
 }
 
+int sof_tplg_token_array(const struct sof_tplg_priv *p, uint32_t token, uint32_t n,
+                         struct sof_tplg_priv *out)
+{
+    uint32_t off = 0;
+    if (!p || !p->data)
+        return SOF_ERR_NODEV;
+    while (in_range(off, VA_LEN, p->size)) {
+        const uint8_t *a = p->data + off;
+        uint32_t asize = rd32(a + VA_SIZE);
+        if (asize < VA_LEN || !in_range(off, asize, p->size))
+            return SOF_ERR_NODEV;
+        struct sof_tplg_priv one;
+        one.data = a;
+        one.size = asize;
+        uint32_t type;
+        if (find_token(&one, token, &type)) {
+            if (n == 0) {
+                *out = one;
+                return SOF_OK;
+            }
+            n--;
+        }
+        off += asize;
+    }
+    return SOF_ERR_NODEV;
+}
+
 int sof_tplg_token_u32(const struct sof_tplg_priv *p, uint32_t token, uint32_t *out)
 {
     uint32_t type;
