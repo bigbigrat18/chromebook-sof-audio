@@ -1212,6 +1212,8 @@ void OsofStreamClose(POSOF_STREAM s)
 // pipelines and reprogram (and restart) the streams.
 // ---------------------------------------------------------------------------
 
+static NTSTATUS DspStartFirmware(POSOF_CONTEXT ctx);
+
 void OsofPowerDown(PVOID adapter)
 {
     POSOF_CONTEXT ctx = (POSOF_CONTEXT)adapter;
@@ -1340,8 +1342,6 @@ static void FreeTopology(POSOF_CONTEXT ctx)
         ctx->TplgFile = NULL;
     }
 }
-
-static NTSTATUS DspStartFirmware(POSOF_CONTEXT ctx);
 
 static NTSTATUS BootDsp(POSOF_CONTEXT ctx)
 {
