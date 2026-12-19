@@ -5,7 +5,7 @@ built on [Sound Open Firmware](https://github.com/thesofproject/sof).
 It replaces the paid SOF DSP driver in CoolStar's stack and works alongside
 CoolStar's **free, open-source** bus, codec and amp drivers.
 
-**Version 1.0.0**: the built-in speakers work in Windows. 🔊
+**Version 1.1.0**: speakers, headphones (with automatic switching) and the built-in microphones work in Windows. 🔊🎧🎤
 
 ## What works
 
@@ -18,6 +18,11 @@ CoolStar's **free, open-source** bus, codec and amp drivers.
 | Speaker pipeline in the DSP (PCM 0 → SSP1 → MAX98357A) | ✅ |
 | **Speakers** endpoint in Windows (WaveRT, 48 kHz / 16-bit / stereo) | ✅ |
 | Amp on/off with playback (via CoolStar's `max98357a` driver) | ✅ |
+| Headphones (PCM 1 → SSP2 → DA7219) | ✅ |
+| Jack detection (DA7219 HID reports from CoolStar's `da7219` driver) | ✅ |
+| Automatic speakers ↔ headphones switching, one "Speakers" endpoint | ✅ |
+| **Microphone** endpoint: built-in mics (DMIC, 2 of the 4 mic inputs) | ✅ |
+| Headset mic (switches in when a headset is plugged in) | 🧪 built, not tested yet |
 
 Tested on the **Dell Chromebook 3100 2-in-1 (`fleex`, Gemini Lake)** with
 DA7219 + MAX98357A. Other Gemini Lake boards with the same two chips should
@@ -26,13 +31,14 @@ and hardware test log, and [RESEARCH.md](RESEARCH.md) for background.
 
 ## Known issues (to be fixed later)
 
-- **Sleep / resume:** a long sleep (around 20 minutes or more) can bluescreen
-  on wake. The driver has no power management yet, so the DSP loses its
-  firmware and pipeline state while asleep. Until this is fixed, shut down
-  or restart instead of sleeping for long.
-- **Speakers only.** Headphones, jack detection, the internal microphones
-  (DMIC) and the headset mic aren't supported yet. Plugging in headphones
-  won't switch the output.
+- **Occasional bluescreen (`0xE6`, IOMMU DMA violation)** after a while of
+  use, also seen around sleep. Being investigated; the driver has no power
+  management yet either, so prefer shutdown/restart over long sleeps.
+- **Headphones plugged in before boot aren't detected:** unplug and plug
+  them back in once Windows is up.
+- **Built-in mics:** only one mic pair (PDM controller 0) is used. If the
+  Microphone level stays flat, set `OpenSofDmicPdm` to 1 (see
+  [docs/INSTALL.md](docs/INSTALL.md)).
 - **One fixed format:** 48 kHz, 16-bit, stereo. Windows converts everything
   else to that.
 - **No hardware volume:** the Windows volume slider uses software volume.
@@ -53,7 +59,7 @@ Short version, for people who've done this before:
   and CoolStar's free `sklhdaudbus`, `da7219` and `max98357a` drivers.
 - Remove any other driver from the `CSAUDIO\ADSP` device.
 - Download the package and run `.\install.ps1` as Administrator.
-- Pick **Speakers** in Sound settings.
+- Pick **Speakers** and **Microphone** in Sound settings.
 
 ## Other Chromebooks: contributions welcome! 🙌
 

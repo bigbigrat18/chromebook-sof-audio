@@ -130,6 +130,17 @@ interface, so the codec isn't involved.
 - **Sleep:** a sleep of roughly 20+ minutes bluescreens on wake (no power
   management yet). Short sleeps may survive. Tracked as a known issue for after 1.0.0.
 - **1.0.0:** boot beep removed; released with the speaker endpoint.
+- **2026-12-19, build 28:** all four pipelines come up (speakers, headphones
+  PCM 1 playback on SSP2 2x20-bit, headset mic PCM 1 capture, DMIC PCM 99).
+  The DA7219 HID collection is found; **headphones and automatic
+  speakers <-> headphones switching work.** 🎧
+- **Build 29:** the internal mic stream opened, but the firmware rejected
+  PCM_PARAMS with -22. The topology enables both PDM controllers (4 mics) and
+  the firmware wants the PCM channel count to match.
+- **Build 30: built-in mics work** with one PDM controller (PDM 0, 2 mics). 🎤
+- **Bluescreen:** `0xE6` / `0x26` (IOMMU DMA violation), param 3 `0x0e355f37`,
+  param 4 `4`, no device object. Kernel DMA Protection and Memory integrity are
+  both off, and Driver Verifier isn't running. Cause still unknown.
 
 ## Speaker pipeline (from `sof-glk-da7219.tplg`)
 

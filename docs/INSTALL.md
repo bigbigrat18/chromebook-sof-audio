@@ -129,6 +129,13 @@ Endpoint   : Speakers (OpenSOF Audio DSP (Gemini Lake))
 Go to **Settings → System → Sound → Output** and pick **Speakers**. Start with
 the volume low, then play something. 🔊
 
+- **Headphones:** just plug them in. The sound moves from the speakers to the
+  headphones on its own and back when you unplug them; Windows keeps showing
+  one "Speakers" device. If they were plugged in before Windows started,
+  unplug and replug them once. 🎧
+- **Microphone:** under **Input**, pick **Microphone**. It uses the built-in
+  mics, or the headset mic while a headset is plugged in. 🎤
+
 ## Updating
 
 Download the new package and run `.\install.ps1` from it. It replaces the old
@@ -159,6 +166,13 @@ turn Secure Boot back on.
   `bcdedit` can't turn test signing on.
 - **The driver installed but the DSP still uses another driver:** redo
   step 3.
+- **The Microphone level never moves:** your board may wire its mics to the
+  other mic controller. In an Administrator PowerShell run the line below,
+  then reboot (set it back to 0 the same way):
+
+  ```powershell
+  Get-PnpDevice | ? InstanceId -like 'CSAUDIO\ADSP*' | % { Set-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Enum\$($_.InstanceId)\Device Parameters" OpenSofDmicPdm 1 -Type DWord }
+  ```
 
 ## Is my Chromebook supported?
 
