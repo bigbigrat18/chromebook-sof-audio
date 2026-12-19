@@ -998,6 +998,22 @@ static void StreamReroute(POSOF_STREAM s)
     StreamNote(s, ret);
 }
 
+// Grab an HDA host DMA stream from the bus. The bus switches the stream to
+// the DSP here (PPCTL.PROCEN), and only here.
+static NTSTATUS StreamGetHda(POSOF_STREAM s)
+{
+    POSOF_CONTEXT ctx = s->Ctx;
+    HDAUDIO_STREAM_FORMAT fmt;
+    RtlZeroMemory(&fmt, sizeof(fmt));
+    fmt.SampleRate = OSOF_RATE;
+    fmt.ValidBitsPerSample = OSOF_BITS;
+    fmt.ContainerSize = OSOF_BITS;
+    fmt.NumberOfChannels = OSOF_CHANNELS;
+    if (s->Capture)
+        return ctx->Bus.GetCaptureStream(ctx->Bus.Context, fmt, &s->Hda, &s->Tag);
+    return ctx->Bus.GetRenderStream(ctx->Bus.Context, fmt, &s->Hda, &s->Tag);
+}
+
 NTSTATUS OsofStreamOpen(PVOID adapter, BOOLEAN capture, POSOF_STREAM *out)
 {
     POSOF_CONTEXT ctx = (POSOF_CONTEXT)adapter;
@@ -1016,16 +1032,7 @@ NTSTATUS OsofStreamOpen(PVOID adapter, BOOLEAN capture, POSOF_STREAM *out)
     if (*slot) {
         status = STATUS_DEVICE_BUSY;
     } else if (ctx->HaveBus && ctx->Dsp.booted && s->Pipe) {
-        HDAUDIO_STREAM_FORMAT fmt;
-        RtlZeroMemory(&fmt, sizeof(fmt));
-        fmt.SampleRate = OSOF_RATE;
-        fmt.ValidBitsPerSample = OSOF_BITS;
-        fmt.ContainerSize = OSOF_BITS;
-        fmt.NumberOfChannels = OSOF_CHANNELS;
-        if (capture)
-            status = ctx->Bus.GetCaptureStream(ctx->Bus.Context, fmt, &s->Hda, &s->Tag);
-        else
-            status = ctx->Bus.GetRenderStream(ctx->Bus.Context, fmt, &s->Hda, &s->Tag);
+        status = StreamGetHda(s);
         if (NT_SUCCESS(status))
             *slot = s;
     }
@@ -1285,6 +1292,17 @@ void OsofPowerUp(PVOID adapter)
         POSOF_STREAM s = streams[i];
         if (!s || s->Dead)
             continue;
+        // The controller reset of the sleep cleared PPCTL.PROCEN, which
+        // hands the stream to the DSP; the bus only sets it when a stream
+        // is handed out. Without it the firmware's host DMA never moves and
+        // IPC wedges. Give the stream back and take it again.
+        ctx->Bus.FreeStream(ctx->Bus.Context, s->Hda);
+        NTSTATUS gs = StreamGetHda(s);
+        if (!NT_SUCCESS(gs)) {
+            Logf(ctx, "power: cannot get %s stream back: %08x", s->Capture ? "capture" : "render", gs);
+            s->Dead = TRUE;
+            continue;
+        }
         struct sof_pipe *to = RouteFor(ctx, s->Capture);
         if (to)
             s->Pipe = to;
@@ -1297,7 +1315,8 @@ void OsofPowerUp(PVOID adapter)
              PipeName(ctx, s->Pipe), s->State, ret);
         StreamNote(s, ret);
     }
-    Logf(ctx, "power: awake, result %d", result);
+    Logf(ctx, "power: awake, result %d, ppctl %08x", result,
+         ctx->Ppcap ? READ_REGISTER_ULONG((volatile ULONG *)(ctx->Ppcap + ADSP_PP_PPCTL)) : 0);
     UnlockIpc(ctx);
     WriteDiagnostics(ctx, ctx->BootStatus);
 }
