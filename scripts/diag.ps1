@@ -70,7 +70,7 @@ foreach ($d in $devs) {
         }
         Write-Host ("Playback   : {0} start(s), last error {1}" -f $p.OpenSofStreamStarts, (Get-Signed $p.OpenSofStreamLastError))
         if ($null -ne $p.OpenSofCaptureStarts) {
-            Write-Host ("Recording  : {0} start(s)" -f $p.OpenSofCaptureStarts)
+            Write-Host ("Recording  : {0} start(s), last peak {1} of 32767" -f $p.OpenSofCaptureStarts, $p.OpenSofCapturePeak)
         }
     }
     if ($null -ne $p.OpenSofJackDevice) {

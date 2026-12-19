@@ -73,6 +73,7 @@ typedef struct _OSOF_CONTEXT {
     NTSTATUS CaptureEndpointStatus;
     ULONG StreamStarts;
     ULONG CaptureStarts;
+    ULONG LastCapturePeak;
     LONG StreamLastError;
 
     // headset jack
@@ -173,6 +174,7 @@ static void WriteDiagnostics(POSOF_CONTEXT ctx, NTSTATUS bootStatus)
     RegSetDword(key, L"OpenSofJackType", ctx->JackType);
     RegSetDword(key, L"OpenSofJackEvents", ctx->JackEvents);
     RegSetDword(key, L"OpenSofCaptureStarts", ctx->CaptureStarts);
+    RegSetDword(key, L"OpenSofCapturePeak", ctx->LastCapturePeak);
     RegSetDword(key, L"OpenSofStreamStarts", ctx->StreamStarts);
     RegSetDword(key, L"OpenSofStreamLastError", (ULONG)ctx->StreamLastError);
     if (ctx->Tplg && ctx->TplgStatus == SOF_OK) {
@@ -743,6 +745,10 @@ static void StreamUnprogram(POSOF_STREAM s)
 static void StreamHalt(POSOF_STREAM s)
 {
     POSOF_CONTEXT ctx = s->Ctx;
+    if (s->DmaRunning || s->FwStarted)
+        Logf(ctx, "stream: halt %s at dma pos %u", s->Capture ? "capture" : "render",
+             (s->HaveBuffer && s->Size && ctx->Bus.StreamPosition)
+                 ? ctx->Bus.StreamPosition(ctx->Bus.Context, s->Hda) % s->Size : 0);
     if (s->FwStarted) {
         StreamNote(s, StreamIpc(ctx, SOF_IPC_STREAM_TRIG_STOP, s->Pipe->host_comp_id));
         s->FwStarted = FALSE;
@@ -925,6 +931,14 @@ ULONG OsofStreamPosition(POSOF_STREAM s)
     if (s->Dead || !s->HaveBuffer || !s->Size || !ctx->Bus.StreamPosition)
         return 0;
     return ctx->Bus.StreamPosition(ctx->Bus.Context, s->Hda) % s->Size;
+}
+
+void OsofStreamNotePeak(POSOF_STREAM s, ULONG peak)
+{
+    POSOF_CONTEXT ctx = s->Ctx;
+    ctx->LastCapturePeak = peak;
+    Logf(ctx, "stream: %s %s peak sample %u (of 32767)", s->Capture ? "capture" : "render",
+         PipeName(ctx, s->Pipe), peak);
 }
 
 // Release bus resources of a stream. Lock held.

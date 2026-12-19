@@ -183,7 +183,11 @@ static BOOLEAN FormatSupported(PKSDATAFORMAT f)
 class COsofStream : public IMiniportWaveRTStream
 {
 public:
-    explicit COsofStream(POSOF_STREAM s) : m_Ref(1), m_Stream(s), m_PortStream(NULL), m_Mdl(NULL) {}
+    COsofStream(POSOF_STREAM s, BOOLEAN capture)
+        : m_Ref(1), m_Stream(s), m_PortStream(NULL), m_Mdl(NULL), m_Size(0), m_Capture(capture),
+          m_State(KSSTATE_STOP)
+    {
+    }
 
     STDMETHODIMP_(NTSTATUS) QueryInterface(REFIID riid, PVOID *ppv)
     {
@@ -215,7 +219,27 @@ public:
         return FormatSupported(DataFormat) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
     }
 
-    STDMETHODIMP_(NTSTATUS) SetState(KSSTATE State) { return OsofStreamSetState(m_Stream, State); }
+    STDMETHODIMP_(NTSTATUS) SetState(KSSTATE State)
+    {
+        // diagnostics: when a capture stops running, report how loud the
+        // last buffer was (all zeros = the DSP delivers silence)
+        if (m_Capture && m_State == KSSTATE_RUN && State != KSSTATE_RUN && m_Mdl && m_Size) {
+            const SHORT *pcm = (const SHORT *)MmGetSystemAddressForMdlSafe(m_Mdl, NormalPagePriority | MdlMappingNoExecute);
+            if (pcm) {
+                ULONG peak = 0;
+                for (ULONG i = 0; i < m_Size / sizeof(SHORT); i++) {
+                    LONG v = pcm[i] < 0 ? -(LONG)pcm[i] : pcm[i];
+                    if ((ULONG)v > peak)
+                        peak = (ULONG)v;
+                }
+                OsofStreamNotePeak(m_Stream, peak);
+            }
+        }
+        NTSTATUS status = OsofStreamSetState(m_Stream, State);
+        if (NT_SUCCESS(status))
+            m_State = State;
+        return status;
+    }
 
     STDMETHODIMP_(NTSTATUS) GetPosition(PKSAUDIO_POSITION Position)
     {
@@ -245,6 +269,7 @@ public:
             return status;
         }
         m_Mdl = mdl;
+        m_Size = size;
         *AudioBufferMdl = mdl;
         *ActualSize = size;
         *OffsetFromFirstPage = 0;
@@ -259,6 +284,7 @@ public:
         if (AudioBufferMdl)
             m_PortStream->FreePagesFromMdl(AudioBufferMdl);
         m_Mdl = NULL;
+        m_Size = 0;
     }
 
     STDMETHODIMP_(VOID) GetHWLatency(PKSRTAUDIO_HWLATENCY hwLatency)
@@ -292,6 +318,9 @@ private:
     POSOF_STREAM m_Stream;
     PPORTWAVERTSTREAM m_PortStream;
     PMDL m_Mdl;
+    ULONG m_Size;
+    BOOLEAN m_Capture;
+    KSSTATE m_State;
 };
 
 // ---------------------------------------------------------------------------
@@ -363,7 +392,7 @@ public:
         NTSTATUS status = OsofStreamOpen(m_Adapter, m_Capture, &s);
         if (!NT_SUCCESS(status))
             return status;
-        COsofStream *obj = OsofNew<COsofStream>(s);
+        COsofStream *obj = OsofNew<COsofStream>(s, m_Capture);
         if (!obj) {
             OsofStreamClose(s);
             return STATUS_INSUFFICIENT_RESOURCES;

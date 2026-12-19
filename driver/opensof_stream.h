@@ -34,6 +34,9 @@ NTSTATUS OsofStreamSetState(POSOF_STREAM stream, KSSTATE state);
 // Byte offset of the DMA in the buffer. Callable at DISPATCH_LEVEL.
 ULONG OsofStreamPosition(POSOF_STREAM stream);
 
+// Diagnostics: loudest sample seen in the buffer while it ran (capture).
+void OsofStreamNotePeak(POSOF_STREAM stream, ULONG peak);
+
 void OsofStreamClose(POSOF_STREAM stream);
 
 // wavert.cpp: create, register and connect the "Wave" + "Topology"
