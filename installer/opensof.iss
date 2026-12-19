@@ -84,8 +84,8 @@ begin
   WizardForm.StatusLabel.Caption := 'Installing the audio driver...';
   Code := RunInstallScript(False);
   if Code = 11 then begin
-    if MsgBox('This Chromebook doesn''t have the DA7219 codec + MAX98357A amp this driver is tested with.' +
-              #13#10#13#10 + 'Install anyway? You will most likely get no sound.',
+    if MsgBox('This Chromebook doesn''t have the DA7219 codec + MAX98357A amp this driver is tested with.' + #13#10#13#10 +
+              'Install anyway? You will most likely get no sound.',
               mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
       Code := RunInstallScript(True);
   end;
