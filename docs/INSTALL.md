@@ -169,6 +169,14 @@ turn Secure Boot back on.
   Get-PnpDevice | ? InstanceId -like 'CSAUDIO\ADSP*' | % { Set-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Enum\$($_.InstanceId)\Device Parameters" OpenSofDmicPdm 1 -Type DWord }
   ```
 
+- **No sound since 1.1.2:** 1.1.2 moved the audio buffers to Windows' DMA
+  API. To go back to the old way, run this in an Administrator PowerShell
+  and reboot (and please open an issue with your `diag.ps1` output):
+
+  ```powershell
+  Get-PnpDevice | ? InstanceId -like 'CSAUDIO\ADSP*' | % { Set-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Enum\$($_.InstanceId)\Device Parameters" OpenSofDmaApi 0 -Type DWord }
+  ```
+
 ## Is my Chromebook supported?
 
 | Board / chips | Status |
