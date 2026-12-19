@@ -240,6 +240,21 @@ static void test_dmic_pipeline(const sof_tplg *t) {
         CHECK(d.pdm[2].id == 0 && d.pdm[2].enable_mic_a == 0);
     }
     CHECK(p.complete);
+    CHECK(p.dai_channels == 4);
+
+    // board policy: just the first controller -> 2 mics
+    sof_pipe_opts o{};
+    o.dmic_max_pdm = 1;
+    rec.msgs.clear();
+    sof_pipe q;
+    CHECK(sof_pipe_setup_pcm_ex(&q, t, 99, SOF_IPC_STREAM_CAPTURE, 2, &o, rec_send, &rec) == 0);
+    CHECK(q.dai_channels == 2 && q.dai_config.dmic.num_pdm_active == 1);
+    CHECK(q.dai_config.dmic.pdm[0].id == 0 && q.dai_config.dmic.pdm[1].enable_mic_a == 0);
+    o.dmic_first_pdm = 1;
+    CHECK(sof_pipe_setup_pcm_ex(&q, t, 99, SOF_IPC_STREAM_CAPTURE, 2, &o, rec_send, &rec) == 0);
+    CHECK(q.dai_channels == 2 && q.dai_config.dmic.pdm[0].id == 1);
+    o.dmic_first_pdm = 2;
+    CHECK(sof_pipe_setup_pcm_ex(&q, t, 99, SOF_IPC_STREAM_CAPTURE, 2, &o, rec_send, &rec) == SOF_ERR_INVAL);
 }
 
 static void test_errors(const sof_tplg *t) {

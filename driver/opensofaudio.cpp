@@ -143,6 +143,26 @@ static void RegSetDword(HANDLE key, PCWSTR name, ULONG value)
     ZwSetValueKey(key, &us, 0, REG_DWORD, &value, sizeof(value));
 }
 
+// DWORD from the device's Device Parameters key, or `def`.
+static ULONG RegGetDword(POSOF_CONTEXT ctx, PCWSTR name, ULONG def)
+{
+    HANDLE key = NULL;
+    if (!NT_SUCCESS(IoOpenDeviceRegistryKey(ctx->Pdo, PLUGPLAY_REGKEY_DEVICE, KEY_READ, &key)))
+        return def;
+    UNICODE_STRING us;
+    RtlInitUnicodeString(&us, name);
+    UCHAR buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+    ULONG len = 0;
+    ULONG v = def;
+    if (NT_SUCCESS(ZwQueryValueKey(key, &us, KeyValuePartialInformation, buf, sizeof(buf), &len))) {
+        PKEY_VALUE_PARTIAL_INFORMATION info = (PKEY_VALUE_PARTIAL_INFORMATION)buf;
+        if (info->Type == REG_DWORD && info->DataLength == sizeof(ULONG))
+            v = *(const ULONG *)info->Data;
+    }
+    ZwClose(key);
+    return v;
+}
+
 static void WriteDiagnostics(POSOF_CONTEXT ctx, NTSTATUS bootStatus)
 {
     HANDLE key = NULL;
@@ -515,7 +535,14 @@ static void SetUpPipe(POSOF_CONTEXT ctx, struct sof_pipe *p, LONG *status, uint3
 {
     const struct sof_tplg_pcm *pcm = sof_tplg_find_pcm(ctx->Tplg, pcmId);
     Logf(ctx, "%s pipeline: pcm %u '%s'", what, pcmId, pcm ? pcm->pcm_name : "(missing)");
-    *status = sof_pipe_setup_pcm(p, ctx->Tplg, pcmId, dir, CAVS_CORES_NUM, PipeSend, ctx);
+    // The Windows endpoint is stereo and the firmware wants the PCM channel
+    // count to match the enabled mics: use one PDM controller (2 mics).
+    // OpenSofDmicPdm (Device Parameters) picks which one, default 0.
+    struct sof_pipe_opts opts;
+    RtlZeroMemory(&opts, sizeof(opts));
+    opts.dmic_max_pdm = 1;
+    opts.dmic_first_pdm = RegGetDword(ctx, L"OpenSofDmicPdm", 0);
+    *status = sof_pipe_setup_pcm_ex(p, ctx->Tplg, pcmId, dir, CAVS_CORES_NUM, &opts, PipeSend, ctx);
     if (*status != SOF_OK) {
         Logf(ctx, "%s pipeline failed: %d (cmd %08x at %s)", what, *status, p->failed_cmd, p->failed_name);
         return;
@@ -527,8 +554,9 @@ static void SetUpPipe(POSOF_CONTEXT ctx, struct sof_pipe *p, LONG *status, uint3
              ssp->tdm_slot_width, ssp->bclk_rate);
     } else {
         const struct sof_ipc_dai_dmic_params *d = &p->dai_config.dmic;
-        Logf(ctx, "%s pipeline %u ready: host comp %u, DMIC%u %u Hz, %u PDM, clk %u-%u", what, p->pipeline_id,
-             p->host_comp_id, p->dai_index, d->fifo_fs, d->num_pdm_active, d->pdmclk_min, d->pdmclk_max);
+        Logf(ctx, "%s pipeline %u ready: host comp %u, DMIC%u %u Hz, PDM %u (of %u), %u mics, clk %u-%u", what,
+             p->pipeline_id, p->host_comp_id, p->dai_index, d->fifo_fs, d->pdm[0].id, d->num_pdm_active,
+             p->dai_channels, d->pdmclk_min, d->pdmclk_max);
     }
 }
 

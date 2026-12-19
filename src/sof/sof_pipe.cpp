@@ -206,7 +206,7 @@ static int build_ssp_config(struct sof_ipc_dai_config *cfg, const struct sof_tpl
     return SOF_OK;
 }
 
-static int build_dmic_config(struct sof_ipc_dai_config *cfg, const struct sof_tplg_link *l)
+static int build_dmic_config(struct sof_pipe *p, struct sof_ipc_dai_config *cfg, const struct sof_tplg_link *l)
 {
     const struct sof_tplg_hw_config *hw = &l->hw_config[0];
     for (uint32_t i = 0; i < l->num_hw_configs; i++)
@@ -230,10 +230,20 @@ static int build_dmic_config(struct sof_ipc_dai_config *cfg, const struct sof_tp
     if (d->fifo_fs < 8000 || d->fifo_fs > 96000 || (d->fifo_bits != 16 && d->fifo_bits != 32))
         return SOF_ERR_INVAL;
 
+    // board policy: a subset of the controllers
+    uint32_t first = p->opts.dmic_first_pdm;
+    if (first >= d->num_pdm_active)
+        return SOF_ERR_INVAL;
+    uint32_t count = d->num_pdm_active - first;
+    if (p->opts.dmic_max_pdm && count > p->opts.dmic_max_pdm)
+        count = p->opts.dmic_max_pdm;
+    d->num_pdm_active = count;
+
     // one vendor array per PDM controller, each led by its controller id
+    p->dai_channels = 0;
     for (uint32_t i = 0; i < d->num_pdm_active; i++) {
         struct sof_tplg_priv a;
-        if (sof_tplg_token_array(&l->priv, SOF_TKN_INTEL_DMIC_PDM_CTRL_ID, i, &a) != SOF_OK)
+        if (sof_tplg_token_array(&l->priv, SOF_TKN_INTEL_DMIC_PDM_CTRL_ID, first + i, &a) != SOF_OK)
             return SOF_ERR_INVAL;
         struct sof_ipc_dai_dmic_pdm_ctrl *c = &d->pdm[i];
         c->id = (uint16_t)tok(&a, SOF_TKN_INTEL_DMIC_PDM_CTRL_ID, 0);
@@ -243,6 +253,7 @@ static int build_dmic_config(struct sof_ipc_dai_config *cfg, const struct sof_tp
         c->polarity_mic_b = (uint16_t)tok(&a, SOF_TKN_INTEL_DMIC_PDM_POLARITY_B, 0);
         c->clk_edge = (uint16_t)tok(&a, SOF_TKN_INTEL_DMIC_PDM_CLK_EDGE, 0);
         c->skew = (uint16_t)tok(&a, SOF_TKN_INTEL_DMIC_PDM_SKEW, 0);
+        p->dai_channels += (c->enable_mic_a ? 1 : 0) + (c->enable_mic_b ? 1 : 0);
     }
     return SOF_OK;
 }
@@ -266,11 +277,14 @@ static int build_dai_config(struct sof_pipe *p, const struct sof_tplg *t,
     // set during widget setup, as Linux does for the FE hw_params case
     cfg->flags = SOF_DAI_CONFIG_FLAGS_HW_PARAMS;
 
+    int ret;
     switch (cfg->type) {
     case SOF_DAI_INTEL_SSP:
-        return build_ssp_config(cfg, l);
+        ret = build_ssp_config(cfg, l);
+        p->dai_channels = cfg->ssp.tdm_slots;
+        return ret;
     case SOF_DAI_INTEL_DMIC:
-        return build_dmic_config(cfg, l);
+        return build_dmic_config(p, cfg, l);
     default:
         return SOF_ERR_INVAL; // HDA links are not handled yet
     }
@@ -428,7 +442,17 @@ static int is_pipe_member(uint32_t id)
 int sof_pipe_setup_pcm(struct sof_pipe *p, const struct sof_tplg *t, uint32_t pcm_id,
                        uint32_t direction, uint32_t num_cores, sof_pipe_send_fn send, void *ctx)
 {
+    struct sof_pipe_opts none;
+    sof_memset(&none, 0, sizeof(none));
+    return sof_pipe_setup_pcm_ex(p, t, pcm_id, direction, num_cores, &none, send, ctx);
+}
+
+int sof_pipe_setup_pcm_ex(struct sof_pipe *p, const struct sof_tplg *t, uint32_t pcm_id,
+                          uint32_t direction, uint32_t num_cores, const struct sof_pipe_opts *opts,
+                          sof_pipe_send_fn send, void *ctx)
+{
     sof_memset(p, 0, sizeof(*p));
+    p->opts = *opts;
     p->pcm_id = pcm_id;
     p->direction = direction;
     p->pga_comp_id = SOF_PIPE_NO_COMP;

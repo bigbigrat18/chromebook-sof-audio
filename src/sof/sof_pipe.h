@@ -20,6 +20,15 @@
 // when the firmware's reply carries an error.
 typedef int (*sof_pipe_send_fn)(void *ctx, const void *msg, uint32_t size);
 
+// Board policy knobs, all 0 = take the topology as is.
+struct sof_pipe_opts {
+    // Use at most this many DMIC PDM controllers (2 mics each), starting
+    // with controller index dmic_first_pdm in the topology's list. The
+    // firmware wants the PCM channel count to equal the enabled mics.
+    uint32_t dmic_max_pdm;
+    uint32_t dmic_first_pdm;
+};
+
 struct sof_pipe {
     uint32_t pcm_id;
     uint32_t direction;        // SOF_IPC_STREAM_PLAYBACK / CAPTURE
@@ -31,6 +40,8 @@ struct sof_pipe {
     uint32_t dai_type;         // SOF_DAI_INTEL_*
     uint32_t dai_index;        // e.g. 1 for SSP1
     struct sof_ipc_dai_config dai_config;
+    uint32_t dai_channels;     // DMIC: enabled mics; SSP: TDM slots
+    struct sof_pipe_opts opts;
 
     // what is live in the DSP, in creation order (freed in reverse)
     uint32_t num_created;
@@ -52,6 +63,9 @@ struct sof_pipe {
 // On failure everything created so far is freed again.
 int sof_pipe_setup_pcm(struct sof_pipe *p, const struct sof_tplg *t, uint32_t pcm_id,
                        uint32_t direction, uint32_t num_cores, sof_pipe_send_fn send, void *ctx);
+int sof_pipe_setup_pcm_ex(struct sof_pipe *p, const struct sof_tplg *t, uint32_t pcm_id,
+                          uint32_t direction, uint32_t num_cores, const struct sof_pipe_opts *opts,
+                          sof_pipe_send_fn send, void *ctx);
 
 // Free everything sof_pipe_setup_pcm created. Safe to call twice.
 int sof_pipe_free(struct sof_pipe *p, sof_pipe_send_fn send, void *ctx);
