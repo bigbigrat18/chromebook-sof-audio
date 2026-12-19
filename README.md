@@ -1,11 +1,11 @@
-# OpenSOF Audio (chromebook-sof-audio)
+# OpenSOF Audio
 
 A free, open-source Windows driver for the Intel audio DSP on Chromebooks,
 built on [Sound Open Firmware](https://github.com/thesofproject/sof).
 It replaces the paid SOF DSP driver in CoolStar's stack and works alongside
 CoolStar's **free, open-source** bus, codec and amp drivers.
 
-**Version 1.1.0**: speakers, headphones (with automatic switching) and the built-in microphones work in Windows. 🔊🎧🎤
+**Version 1.1.1**: speakers, headphones (with automatic switching) and the built-in microphones work in Windows, and it now comes with a one-click setup exe. 🔊🎧🎤
 
 ## What works
 
