@@ -93,6 +93,13 @@ typedef struct _OSOF_CONTEXT {
     ULONG LastCapturePeak;
     LONG StreamLastError;
 
+    // sleep / wake (PortCls adapter power management)
+    BOOLEAN Suspended;         // DSP powered down for a device low-power state
+    BOOLEAN PowerRegistered;
+    ULONG Suspends;
+    ULONG Resumes;
+    LONG ResumeStatus;         // last wake: 0 ok, NTSTATUS or SOF error
+
     // headset jack
     POSOF_JACK Jack;
     ULONG JackType;            // OSOF_JACK_* bits, changed under IpcLock
@@ -213,6 +220,9 @@ static void WriteDiagnostics(POSOF_CONTEXT ctx, NTSTATUS bootStatus)
     RegSetDword(key, L"OpenSofCaptureStarts", ctx->CaptureStarts);
     RegSetDword(key, L"OpenSofCapturePeak", ctx->LastCapturePeak);
     RegSetDword(key, L"OpenSofDmaAdapter", ctx->Dma ? 1 : 0);
+    RegSetDword(key, L"OpenSofSuspends", ctx->Suspends);
+    RegSetDword(key, L"OpenSofResumes", ctx->Resumes);
+    RegSetDword(key, L"OpenSofResumeStatus", (ULONG)ctx->ResumeStatus);
     RegSetDword(key, L"OpenSofDmaStopTimeouts", ctx->DmaStopTimeouts);
     RegSetDword(key, L"OpenSofStreamStarts", ctx->StreamStarts);
     RegSetDword(key, L"OpenSofStreamLastError", (ULONG)ctx->StreamLastError);
@@ -700,6 +710,8 @@ static void SetUpPipe(POSOF_CONTEXT ctx, struct sof_pipe *p, LONG *status, uint3
     }
 }
 
+static void BuildPipes(POSOF_CONTEXT ctx);
+
 static void SetUpPipelines(POSOF_CONTEXT ctx)
 {
     if (ctx->IpcPing != 0) {
@@ -724,7 +736,16 @@ static void SetUpPipelines(POSOF_CONTEXT ctx)
     }
     Logf(ctx, "topology: %u widgets, %u routes, %u pcms, %u links", ctx->Tplg->num_widgets,
          ctx->Tplg->num_routes, ctx->Tplg->num_pcms, ctx->Tplg->num_links);
+    BuildPipes(ctx);
+}
 
+// Create the four pipelines in a freshly booted DSP (boot and wake).
+static void BuildPipes(POSOF_CONTEXT ctx)
+{
+    RtlZeroMemory(&ctx->SpkPipe, sizeof(ctx->SpkPipe));
+    RtlZeroMemory(&ctx->HpPipe, sizeof(ctx->HpPipe));
+    RtlZeroMemory(&ctx->HsMicPipe, sizeof(ctx->HsMicPipe));
+    RtlZeroMemory(&ctx->DmicPipe, sizeof(ctx->DmicPipe));
     SetUpPipe(ctx, &ctx->SpkPipe, &ctx->SpkPipeStatus, OSOF_SPEAKER_PCM, SOF_IPC_STREAM_PLAYBACK, "speaker");
     SetUpPipe(ctx, &ctx->HpPipe, &ctx->HpPipeStatus, OSOF_HEADSET_PCM, SOF_IPC_STREAM_PLAYBACK, "headphone");
     SetUpPipe(ctx, &ctx->HsMicPipe, &ctx->HsMicPipeStatus, OSOF_HEADSET_PCM, SOF_IPC_STREAM_CAPTURE,
@@ -1056,7 +1077,7 @@ NTSTATUS OsofStreamAllocBuffer(POSOF_STREAM s, ULONG size, PMDL *mdl)
     int ret = SOF_ERR_NOMEM;
     if (NT_SUCCESS(status)) {
         s->Size = size;
-        ret = StreamProgram(s);
+        ret = ctx->Suspended ? SOF_OK : StreamProgram(s);  // wake programs it
         if (ret != SOF_OK)
             status = STATUS_DEVICE_NOT_READY;
     }
@@ -1088,6 +1109,12 @@ NTSTATUS OsofStreamSetState(POSOF_STREAM s, KSSTATE state)
     if (s->Dead) {
         UnlockIpc(ctx);
         return state == KSSTATE_STOP ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY;
+    }
+    if (ctx->Suspended) {
+        // hardware is off: remember the state, OsofPowerUp applies it
+        s->State = state;
+        UnlockIpc(ctx);
+        return STATUS_SUCCESS;
     }
     switch (state) {
     case KSSTATE_RUN:
@@ -1174,6 +1201,106 @@ void OsofStreamClose(POSOF_STREAM s)
 }
 
 // ---------------------------------------------------------------------------
+// Sleep / wake
+//
+// In a device low-power state the bus powers the controller down: the DSP
+// loses its firmware and pipelines and the HDA stream registers (BDL
+// address included) are reset. Starting a stream after wake without
+// reprogramming would let the host DMA fetch a BDL from address 0 and
+// write wherever that points. So: on the way down stop and unprogram the
+// streams and power the DSP off; on the way up boot it again, rebuild the
+// pipelines and reprogram (and restart) the streams.
+// ---------------------------------------------------------------------------
+
+void OsofPowerDown(PVOID adapter)
+{
+    POSOF_CONTEXT ctx = (POSOF_CONTEXT)adapter;
+    LockIpc(ctx);
+    if (ctx->Suspended || !ctx->HaveBus || !ctx->Dsp.booted) {
+        UnlockIpc(ctx);
+        return;
+    }
+    Logf(ctx, "power: going to sleep");
+    POSOF_STREAM streams[] = {ctx->ActiveRender, ctx->ActiveCapture};
+    for (ULONG i = 0; i < ARRAYSIZE(streams); i++) {
+        if (streams[i] && !streams[i]->Dead) {
+            StreamHalt(streams[i]);
+            StreamUnprogram(streams[i]);
+        }
+    }
+    sof_dsp_power_down(&ctx->Dsp);
+    HalClCleanup(ctx);
+    if (ctx->GprocEnabled)
+        SetGprocen(ctx, FALSE);
+    if (ctx->PoweredD0) {
+        ctx->Bus.SetDSPPowerState(ctx->Bus.Context, PowerDeviceD3);
+        ctx->PoweredD0 = FALSE;
+    }
+    // the pipelines died with the firmware
+    RtlZeroMemory(&ctx->SpkPipe, sizeof(ctx->SpkPipe));
+    RtlZeroMemory(&ctx->HpPipe, sizeof(ctx->HpPipe));
+    RtlZeroMemory(&ctx->HsMicPipe, sizeof(ctx->HsMicPipe));
+    RtlZeroMemory(&ctx->DmicPipe, sizeof(ctx->DmicPipe));
+    ctx->Suspended = TRUE;
+    ctx->Suspends++;
+    UnlockIpc(ctx);
+    WriteDiagnostics(ctx, ctx->BootStatus);
+}
+
+void OsofPowerUp(PVOID adapter)
+{
+    POSOF_CONTEXT ctx = (POSOF_CONTEXT)adapter;
+    LockIpc(ctx);
+    if (!ctx->Suspended) {
+        UnlockIpc(ctx);
+        return;
+    }
+    // keep the boot log readable: start over when it is getting full
+    if (ctx->LogLen > OSOF_LOG_SIZE * 3 / 4) {
+        KIRQL irql;
+        KeAcquireSpinLock(&ctx->LogLock, &irql);
+        ctx->LogLen = 0;
+        KeReleaseSpinLock(&ctx->LogLock, irql);
+        Logf(ctx, "(log restarted)");
+    }
+    Logf(ctx, "power: waking up (wake %u)", ctx->Resumes + 1);
+    NTSTATUS status = DspStartFirmware(ctx);
+    LONG result = status;
+    if (NT_SUCCESS(status)) {
+        if (ctx->IpcPing != 0)
+            result = ctx->IpcPing;
+        else if (!ctx->Tplg || ctx->TplgStatus != SOF_OK)
+            result = SOF_ERR_NODEV;
+        else
+            BuildPipes(ctx);
+    }
+    ctx->Suspended = FALSE;
+    ctx->Resumes++;
+    ctx->ResumeStatus = result;
+
+    POSOF_STREAM streams[] = {ctx->ActiveRender, ctx->ActiveCapture};
+    for (ULONG i = 0; i < ARRAYSIZE(streams); i++) {
+        POSOF_STREAM s = streams[i];
+        if (!s || s->Dead)
+            continue;
+        struct sof_pipe *to = RouteFor(ctx, s->Capture);
+        if (to)
+            s->Pipe = to;
+        if (result != 0 || !s->Buf.Va || !s->Size || !s->Pipe || !s->Pipe->complete)
+            continue;
+        int ret = StreamProgram(s);
+        if (ret == SOF_OK && s->State == KSSTATE_RUN)
+            ret = StreamRun(s);
+        Logf(ctx, "power: %s stream back on %s (state %d) -> %d", s->Capture ? "capture" : "render",
+             PipeName(ctx, s->Pipe), s->State, ret);
+        StreamNote(s, ret);
+    }
+    Logf(ctx, "power: awake, result %d", result);
+    UnlockIpc(ctx);
+    WriteDiagnostics(ctx, ctx->BootStatus);
+}
+
+// ---------------------------------------------------------------------------
 // Jack
 // ---------------------------------------------------------------------------
 
@@ -1213,6 +1340,8 @@ static void FreeTopology(POSOF_CONTEXT ctx)
         ctx->TplgFile = NULL;
     }
 }
+
+static NTSTATUS DspStartFirmware(POSOF_CONTEXT ctx);
 
 static NTSTATUS BootDsp(POSOF_CONTEXT ctx)
 {
@@ -1258,7 +1387,17 @@ static NTSTATUS BootDsp(POSOF_CONTEXT ctx)
         Logf(ctx, "no NHLT / topology hints from ACPI");
     }
 
-    status = ctx->Bus.SetDSPPowerState(ctx->Bus.Context, PowerDeviceD0);
+    status = DspStartFirmware(ctx);
+    if (!NT_SUCCESS(status))
+        return status;
+    SetUpPipelines(ctx);
+    return STATUS_SUCCESS;
+}
+
+// Power the DSP up, boot SOF and ping it (boot and wake).
+static NTSTATUS DspStartFirmware(POSOF_CONTEXT ctx)
+{
+    NTSTATUS status = ctx->Bus.SetDSPPowerState(ctx->Bus.Context, PowerDeviceD0);
     if (!NT_SUCCESS(status)) {
         Logf(ctx, "SetDSPPowerState(D0) failed %08x", status);
         return status;
@@ -1306,8 +1445,6 @@ static NTSTATUS BootDsp(POSOF_CONTEXT ctx)
     RtlZeroMemory(&reply, sizeof(reply));
     ctx->IpcPing = sof_ipc3_tx(&ctx->Dsp, &ping, sizeof(ping), &reply, sizeof(reply), 100000);
     Logf(ctx, "IPC ping: result %d, reply cmd %08x size %u", ctx->IpcPing, reply.hdr.cmd, reply.hdr.size);
-
-    SetUpPipelines(ctx);
     return STATUS_SUCCESS;
 }
 
@@ -1326,8 +1463,9 @@ static void StopDsp(POSOF_CONTEXT ctx)
     FreeTopology(ctx);
     if (!ctx->HaveBus)
         return;
-    if (ctx->Dsp.hal.read32)
+    if (ctx->Dsp.hal.read32 && !ctx->Suspended)
         sof_dsp_power_down(&ctx->Dsp);
+    ctx->Suspended = FALSE;
     HalClCleanup(ctx);
     if (ctx->GprocEnabled)
         SetGprocen(ctx, FALSE);
@@ -1361,6 +1499,10 @@ static NTSTATUS StartDevice(PDEVICE_OBJECT DeviceObject, PIRP Irp, PRESOURCELIST
     ctx->StreamLastError = 0;
     ctx->JackType = 0;
     ctx->JackEvents = 0;
+    ctx->Suspended = FALSE;
+    ctx->Suspends = 0;
+    ctx->Resumes = 0;
+    ctx->ResumeStatus = 0;
     RtlZeroMemory(&ctx->SpkPipe, sizeof(ctx->SpkPipe));
     RtlZeroMemory(&ctx->HpPipe, sizeof(ctx->HpPipe));
     RtlZeroMemory(&ctx->HsMicPipe, sizeof(ctx->HsMicPipe));
@@ -1378,6 +1520,11 @@ static NTSTATUS StartDevice(PDEVICE_OBJECT DeviceObject, PIRP Irp, PRESOURCELIST
         ctx->EndpointsInstalled = NT_SUCCESS(ctx->EndpointStatus);
         ctx->CaptureEndpointStatus = capStatus;
         Logf(ctx, "render endpoint: %08x, capture endpoint: %08x", ctx->EndpointStatus, capStatus);
+    }
+    if (NT_SUCCESS(bootStatus) && !ctx->PowerRegistered) {
+        NTSTATUS ps = OsofRegisterPower(DeviceObject, ctx);
+        ctx->PowerRegistered = NT_SUCCESS(ps);
+        Logf(ctx, "power management: %08x", ps);
     }
     if (NT_SUCCESS(bootStatus) && (ctx->HpPipeStatus == SOF_OK || ctx->HsMicPipeStatus == SOF_OK)) {
         NTSTATUS js = OsofJackStart(DeviceObject->DriverObject, JackChanged, JackLog, ctx, &ctx->Jack);

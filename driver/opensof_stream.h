@@ -42,6 +42,14 @@ void OsofStreamNotePeak(POSOF_STREAM stream, ULONG peak);
 
 void OsofStreamClose(POSOF_STREAM stream);
 
+// Sleep / wake of the DSP side, called from the adapter power manager.
+void OsofPowerDown(PVOID adapter);
+void OsofPowerUp(PVOID adapter);
+
+// wavert.cpp: register the adapter power manager (IAdapterPowerManagement)
+// that calls OsofPowerDown/OsofPowerUp on device power changes.
+NTSTATUS OsofRegisterPower(PDEVICE_OBJECT DeviceObject, PVOID adapter);
+
 // wavert.cpp: create, register and connect the "Wave" + "Topology"
 // subdevices (render) and, with `capture`, "WaveCapture" +
 // "TopologyCapture". Returns the render result; the capture one goes to

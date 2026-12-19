@@ -538,6 +538,74 @@ out:
     return status;
 }
 
+// ---------------------------------------------------------------------------
+// Adapter power management: device D-state changes go to the DSP side
+// ---------------------------------------------------------------------------
+
+class COsofPower : public IAdapterPowerManagement
+{
+public:
+    COsofPower(PVOID adapter) : m_Ref(1), m_Adapter(adapter), m_State(PowerDeviceD0) {}
+
+    STDMETHODIMP_(NTSTATUS) QueryInterface(REFIID riid, PVOID *ppv)
+    {
+        if (IsEqualGUIDAligned(riid, IID_IUnknown) || IsEqualGUIDAligned(riid, IID_IAdapterPowerManagement)) {
+            *ppv = PVOID(PADAPTERPOWERMANAGEMENT(this));
+            AddRef();
+            return STATUS_SUCCESS;
+        }
+        *ppv = NULL;
+        return STATUS_INVALID_PARAMETER;
+    }
+    STDMETHODIMP_(ULONG) AddRef() { return (ULONG)InterlockedIncrement(&m_Ref); }
+    STDMETHODIMP_(ULONG) Release()
+    {
+        LONG r = InterlockedDecrement(&m_Ref);
+        if (r == 0)
+            OsofDelete(this);
+        return (ULONG)r;
+    }
+
+    STDMETHODIMP_(void) PowerChangeState(POWER_STATE NewState)
+    {
+        DEVICE_POWER_STATE to = NewState.DeviceState;
+        if (to == m_State)
+            return;
+        if (to == PowerDeviceD0)
+            OsofPowerUp(m_Adapter);
+        else if (m_State == PowerDeviceD0)
+            OsofPowerDown(m_Adapter);
+        m_State = to;
+    }
+    STDMETHODIMP_(NTSTATUS) QueryPowerChangeState(POWER_STATE NewStateQuery)
+    {
+        UNREFERENCED_PARAMETER(NewStateQuery);
+        return STATUS_SUCCESS;
+    }
+    STDMETHODIMP_(NTSTATUS) QueryDeviceCapabilities(PDEVICE_CAPABILITIES PowerDeviceCaps)
+    {
+        UNREFERENCED_PARAMETER(PowerDeviceCaps);
+        return STATUS_SUCCESS;
+    }
+
+    ~COsofPower() {}
+
+private:
+    LONG m_Ref;
+    PVOID m_Adapter;
+    DEVICE_POWER_STATE m_State;
+};
+
+NTSTATUS OsofRegisterPower(PDEVICE_OBJECT DeviceObject, PVOID adapter)
+{
+    COsofPower *pm = OsofNew<COsofPower>(adapter);
+    if (!pm)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    NTSTATUS status = PcRegisterAdapterPowerManagement(PUNKNOWN(PADAPTERPOWERMANAGEMENT(pm)), DeviceObject);
+    pm->Release();  // PortCls keeps its own reference
+    return status;
+}
+
 NTSTATUS OsofInstallSubdevices(PDEVICE_OBJECT DeviceObject, PIRP Irp, PRESOURCELIST ResourceList,
                                PVOID adapter, BOOLEAN capture, NTSTATUS *captureStatus)
 {
