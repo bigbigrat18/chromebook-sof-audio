@@ -81,10 +81,28 @@ jobs:
 
           Get-ChildItem -Recurse package | Select-Object FullName, Length
 
+          # setup .exe (Inno Setup 6) around the same package
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE) { throw "installing Inno Setup failed" }
+          }
+          & $iscc "/DAppVersion=$version" "/DPackageDir=..\package" installer\opensof.iss
+          if ($LASTEXITCODE) { throw "ISCC failed" }
+          $exe = Get-ChildItem out\*.exe | Select-Object -First 1
+          & "$bin\signtool.exe" sign /fd SHA256 /sha1 $cert.Thumbprint $exe.FullName
+          if ($LASTEXITCODE) { throw "signtool (setup) failed" }
+          Get-ChildItem out | Select-Object FullName, Length
+
       - uses: actions/upload-artifact@v4
         with:
           name: opensofaudio-${{ github.run_number }}
           path: package
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: opensofaudio-setup-${{ github.run_number }}
+          path: out/*.exe
 
   # Publishes the driver package as a GitHub release: either from the
   # "Run workflow" button with a release_tag, or by pushing a v* tag.
@@ -102,6 +120,11 @@ jobs:
         with:
           name: opensofaudio-${{ github.run_number }}
           path: pkg
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: opensofaudio-setup-${{ github.run_number }}
+          path: setup
 
       - name: Create release
         env:
@@ -124,13 +147,15 @@ jobs:
           fi
           zip="OpenSOF-Audio-${ver}.zip"
           (cd pkg && zip -r -q "../$zip" .)
+          exe="OpenSOF-Audio-Setup-${ver}.exe"
+          mv setup/*.exe "$exe"
           notes="docs/releases/${TAG}.md"
           if [ ! -f "$notes" ]; then
             notes="$RUNNER_TEMP/notes.md"
             echo "OpenSOF Audio ${ver}. See the [install guide](docs/INSTALL.md) and README for known issues." > "$notes"
           fi
           printf '\n\nDriver package version: `%s.%s`\n' "$ver" "${{ github.run_number }}" >> "$notes"
-          gh release create "$TAG" "$zip" \
+          gh release create "$TAG" "$exe" "$zip" \
             --title "OpenSOF Audio ${ver}" \
             --notes-file "$notes" \
             --target "$GITHUB_SHA"

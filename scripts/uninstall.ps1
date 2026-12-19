@@ -27,4 +27,7 @@ foreach ($store in 'Root', 'TrustedPublisher') {
             Remove-Item -Path $_.PSPath
         }
 }
+# a pending "finish install after restart" from the installer
+Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce' -Name 'OpenSOFAudioFinishInstall' -ErrorAction SilentlyContinue
+
 Write-Host "To leave test mode: bcdedit /set testsigning off, then reboot."

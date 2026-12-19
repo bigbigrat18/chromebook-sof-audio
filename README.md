@@ -54,12 +54,11 @@ and hardware test log, and [RESEARCH.md](RESEARCH.md) for background.
 
 👉 **Follow the step-by-step guide: [docs/INSTALL.md](docs/INSTALL.md)**
 
-Short version, for people who've done this before:
-- You need Secure Boot off, test signing on (`bcdedit /set testsigning on`),
-  and CoolStar's free `sklhdaudbus`, `da7219` and `max98357a` drivers.
-- Remove any other driver from the `CSAUDIO\ADSP` device.
-- Download the package and run `.\install.ps1` as Administrator.
-- Pick **Speakers** and **Microphone** in Sound settings.
+Short version: install CoolStar's free `sklhdaudbus`, `da7219` and
+`max98357a` drivers, turn **Secure Boot off**, then run
+**`OpenSOF-Audio-Setup-x.y.z.exe`** from the Releases page. It turns test
+signing on, takes over the audio DSP and finishes by itself after a restart
+if one is needed. Then pick **Speakers** and **Microphone** in Sound settings.
 
 ## Other Chromebooks: contributions welcome! 🙌
 
@@ -76,6 +75,7 @@ driver/       Windows PortCls driver (adapter + WaveRT/topology miniports), INF
 tests/        host unit tests, including a simulated cAVS 1.5 DSP
 firmware/     SOF firmware + topology from sof-bin (Intel licence)
 scripts/      install / diagnostics / uninstall
+installer/    Inno Setup script for the setup .exe
 ```
 
 ## Building

@@ -1,7 +1,7 @@
 # Installing OpenSOF Audio
 
-This guide gets the built-in speakers working on a supported Chromebook running
-Windows. It takes about 10 minutes.
+This guide gets the speakers, headphones and microphones working on a supported
+Chromebook running Windows. With the setup program it takes about 5 minutes.
 
 > **Supported right now:** Gemini Lake Chromebooks with a **DA7219** headset
 > codec and a **MAX98357A** speaker amp. This was tested on the
@@ -12,10 +12,10 @@ Windows. It takes about 10 minutes.
 
 ## What you're getting into
 
-- Only the **speakers** work for now: no headphones, no microphones.
-- **Don't let the laptop sleep for long.** A long sleep (around 20 minutes or
-  more) can bluescreen on wake. Shut down or restart instead. Fixing this is
-  the next item on the roadmap.
+- Speakers, headphones (with automatic switching) and the built-in mics work.
+  The headset mic should work too but hasn't been tested yet.
+- **An occasional bluescreen** has been seen after a while of use and around
+  sleep. It's being investigated. Shutting down instead of long sleeps is safest.
 - The driver is **test-signed**, so Windows must run in **test signing mode**.
   - You'll see a small "Test Mode" watermark in the corner of the desktop.
   - Some games with anti-cheat, and some other apps, refuse to run in test
@@ -38,9 +38,10 @@ You need:
 
    OpenSOF Audio replaces only the **paid** part, the SOF audio DSP driver.
 
-## 2. Check your hardware
+## 2. Check your hardware (optional)
 
-Open **PowerShell** and run:
+The setup program checks this for you. To check by hand, open **PowerShell**
+and run:
 
 ```powershell
 Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -match 'CTLR_DEV_3198|DLGS7219|MX98357A' } |
@@ -60,71 +61,61 @@ You should see three devices:
 - **The DA7219 or MAX98357A line is missing:** your board uses different
   audio chips, and it isn't supported yet.
 
-## 3. Remove any other DSP driver
+## 3. Turn off Secure Boot
 
-If the audio DSP device already uses another driver (for example CoolStar's
-paid SOF driver), Windows will keep using it instead of this one, because a
-properly signed driver always wins over a test-signed one.
+The driver is test-signed, and Windows only allows test signing with Secure
+Boot off. On MrChromebox UEFI firmware, press **Esc** during boot to open the
+firmware setup, find the Secure Boot setting and turn it off. Menu names vary
+between firmware versions.
 
-1. Open **Device Manager**, find the audio DSP device (InstanceId
-   `CSAUDIO\ADSP&...`). It's usually under *Sound, video and game
-   controllers* or *System devices*.
-2. Right-click it → **Uninstall device**, tick **"Attempt to remove the
-   driver for this device"**, then click Uninstall.
+## 4. Run the setup
 
-If the device shows a yellow warning (no driver), it's already ready.
+1. Download **`OpenSOF-Audio-Setup-x.y.z.exe`** from the repository's
+   **Releases** page.
+   - Windows SmartScreen may warn about an unknown publisher: click
+     **More info → Run anyway**.
+2. Run it and click through. Setup:
+   - checks your hardware
+   - turns on Windows test signing
+   - trusts the package's test certificate
+   - installs the driver, **replacing any other driver on the audio DSP**
+     (for example CoolStar's paid one)
+3. If test signing was off, setup asks you to **restart**. The install
+   finishes by itself after the restart, and a message tells you when it's done.
 
-## 4. Turn on test signing
+To uninstall: **Settings → Apps → Installed apps → OpenSOF Audio → Uninstall**.
 
-1. **Turn off Secure Boot** in the firmware setup. On MrChromebox UEFI
-   firmware, press **Esc** during boot to open it, then find the Secure Boot
-   setting and turn it off. Menu names vary between firmware versions.
-2. Open **PowerShell as Administrator** (right-click Start → *Terminal
-   (Admin)*), run:
-   ```powershell
-   bcdedit /set testsigning on
-   ```
-3. **Reboot.** You should see "Test Mode" in the bottom-right corner.
+### Manual install (zip, for test builds)
 
-## 5. Download the driver
+Newer test builds are on the **Actions** tab: open the latest green run and
+download `opensofaudio-setup-N` (the setup .exe) or `opensofaudio-N` (the zip)
+at the bottom. You need to be signed in to GitHub for artifacts.
 
-1. Download the latest release from the repository's **Releases** page. For
-   the newest test build, use the **Actions** tab instead: open the latest
-   green run and download the `opensofaudio-N` artifact at the bottom. You
-   need to be signed in to GitHub for artifacts.
-2. Unzip it, for example to `Downloads\opensofaudio`.
-
-## 6. Install
-
-In an **Administrator** PowerShell:
+For the zip, unzip it, then in an **Administrator** PowerShell:
 
 ```powershell
-cd $HOME\Downloads\opensofaudio
+cd $HOME\Downloads\opensofaudio-N
 Set-ExecutionPolicy -Scope Process Bypass -Force
 .\install.ps1
 ```
 
 If Windows unzipped it into a nested folder, `cd` one level deeper, to
-wherever `install.ps1` is.
-
-The script:
-- checks your hardware and test signing
-- trusts the package's test certificate
-- installs the driver
-- prints a status report
-
-A good report ends with something like:
+wherever `install.ps1` is. The script does the same as the setup .exe and then
+prints a status report. If it turned test signing on, restart; the install
+finishes by itself after that. A good report includes:
 
 ```
 Boot stage : booted
 IPC ping   : OK
 Topology   : OK - 60 widgets, 28 routes, 6 pcms, 6 links
 Speaker pipe: OK (12 IPCs)
-Endpoints  : registered
+Render endpoint : registered
+Capture endpoint: registered
+Endpoint   : Microphone (OpenSOF Audio DSP (Gemini Lake))
 Endpoint   : Speakers (OpenSOF Audio DSP (Gemini Lake))
 ```
 
-## 7. Use it
+## 5. Use it
 
 Go to **Settings → System → Sound → Output** and pick **Speakers**. Start with
 the volume low, then play something. 🔊
@@ -138,19 +129,21 @@ the volume low, then play something. 🔊
 
 ## Updating
 
-Download the new package and run `.\install.ps1` from it. It replaces the old
-version.
+Run the newer setup .exe (or `.\install.ps1` from a newer zip). It replaces the
+old version.
 
 ## Uninstalling
 
-In an Administrator PowerShell, inside the package folder:
+**Settings → Apps → Installed apps → OpenSOF Audio → Uninstall.** If you
+installed from the zip instead, run this in an Administrator PowerShell
+inside the package folder:
 
 ```powershell
 Set-ExecutionPolicy -Scope Process Bypass -Force
 .\uninstall.ps1
 ```
 
-This removes the driver and the test certificates it trusted. To leave test
+Either way this removes the driver and the test certificates it trusted. To leave test
 mode afterwards, run `bcdedit /set testsigning off` and reboot. You can then
 turn Secure Boot back on.
 
@@ -162,10 +155,12 @@ turn Secure Boot back on.
 - **No Speakers device, or no sound:** run `.\diag.ps1` and open an issue
   with its full output. It contains the driver's boot log, which shows
   exactly which step failed.
-- **"Test signing is OFF":** redo step 4. Secure Boot must be off, otherwise
-  `bcdedit` can't turn test signing on.
-- **The driver installed but the DSP still uses another driver:** redo
+- **"Secure Boot is enabled" / test signing can't be turned on:** redo
   step 3.
+- **Diagnostics:** setup installs to `C:\Program Files\OpenSOF Audio`. Its
+  `install.log` has setup's output, and `diag.ps1` there prints the driver's
+  status report:
+  `powershell -ExecutionPolicy Bypass -File "C:\Program Files\OpenSOF Audio\diag.ps1"`
 - **The Microphone level never moves:** your board may wire its mics to the
   other mic controller. In an Administrator PowerShell run the line below,
   then reboot (set it back to 0 the same way):

@@ -1,0 +1,21 @@
+OpenSOF Audio: free, open-source audio driver for Intel SOF Chromebooks running Windows.
+
+Before you install:
+
+- Supported: Gemini Lake Chromebooks with a DA7219 codec + MAX98357A amp
+  (tested on the Dell Chromebook 3100 "fleex").
+
+- CoolStar's free audio drivers must already be installed: the audio bus
+  (sklhdaudbus), DA7219 and MAX98357A.
+
+- Secure Boot must be OFF in the firmware setup. This driver is test-signed:
+  setup turns on Windows test signing for you, which shows a "Test Mode"
+  watermark and stops some anti-cheat games from running.
+
+- If another driver (for example CoolStar's paid one) runs the audio DSP,
+  setup replaces it with OpenSOF Audio.
+
+- If test signing was off, you'll be asked to restart. The install finishes
+  by itself after the restart.
+
+Uninstall any time from Settings -> Apps.
