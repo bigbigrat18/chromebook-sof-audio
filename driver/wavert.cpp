@@ -256,18 +256,10 @@ public:
         ULONG size = (RequestedSize + 255) & ~255u;
         if (size < 1024)
             size = 1024;
-        PHYSICAL_ADDRESS low, high;
-        low.QuadPart = 0;
-        high.QuadPart = 0xFFFFFFFF;
-        PMDL mdl = m_PortStream->AllocateContiguousPagesForMdl(low, high, size);
-        if (!mdl)
-            return STATUS_INSUFFICIENT_RESOURCES;
-        PHYSICAL_ADDRESS pa = m_PortStream->GetPhysicalPageAddress(mdl, 0);
-        NTSTATUS status = OsofStreamSetBuffer(m_Stream, pa, size);
-        if (!NT_SUCCESS(status)) {
-            m_PortStream->FreePagesFromMdl(mdl);
+        PMDL mdl = NULL;
+        NTSTATUS status = OsofStreamAllocBuffer(m_Stream, size, &mdl);
+        if (!NT_SUCCESS(status))
             return status;
-        }
         m_Mdl = mdl;
         m_Size = size;
         *AudioBufferMdl = mdl;
@@ -280,9 +272,8 @@ public:
     STDMETHODIMP_(VOID) FreeAudioBuffer(PMDL AudioBufferMdl, ULONG BufferSize)
     {
         UNREFERENCED_PARAMETER(BufferSize);
-        OsofStreamClearBuffer(m_Stream);
-        if (AudioBufferMdl)
-            m_PortStream->FreePagesFromMdl(AudioBufferMdl);
+        UNREFERENCED_PARAMETER(AudioBufferMdl);
+        OsofStreamFreeBuffer(m_Stream);  // the MDL belongs to the stream
         m_Mdl = NULL;
         m_Size = 0;
     }

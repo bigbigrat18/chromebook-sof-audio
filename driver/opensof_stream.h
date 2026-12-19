@@ -21,11 +21,14 @@ typedef struct _OSOF_STREAM OSOF_STREAM, *POSOF_STREAM;
 // context passed to OsofInstallSubdevices. One stream per direction.
 NTSTATUS OsofStreamOpen(PVOID adapter, BOOLEAN capture, POSOF_STREAM *stream);
 
-// Point the host DMA at a physically contiguous buffer and send PCM_PARAMS.
-NTSTATUS OsofStreamSetBuffer(POSOF_STREAM stream, PHYSICAL_ADDRESS pa, ULONG size);
+// Allocate the audio buffer as DMA memory of the HDA controller (a common
+// buffer from its DMA adapter, so the IOMMU maps it), point the host DMA at
+// it and send PCM_PARAMS. *mdl describes it for PortCls and stays owned by
+// the stream.
+NTSTATUS OsofStreamAllocBuffer(POSOF_STREAM stream, ULONG size, PMDL *mdl);
 
-// Drop the buffer (PCM_FREE, stream cleanup).
-void OsofStreamClearBuffer(POSOF_STREAM stream);
+// Stop DMA, PCM_FREE, free the buffer. Also done by OsofStreamClose.
+void OsofStreamFreeBuffer(POSOF_STREAM stream);
 
 // KSSTATE transitions: RUN starts DMA + firmware (+ speaker amp), PAUSE
 // pauses, STOP stops and rewinds the position to 0.

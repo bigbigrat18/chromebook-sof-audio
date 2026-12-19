@@ -73,6 +73,10 @@ foreach ($d in $devs) {
             Write-Host ("Recording  : {0} start(s), last peak {1} of 32767" -f $p.OpenSofCaptureStarts, $p.OpenSofCapturePeak)
         }
     }
+    if ($null -ne $p.OpenSofDmaAdapter) {
+        $dma = if ($p.OpenSofDmaAdapter -eq 1) { 'windows dma api (iommu-safe)' } else { 'raw physical addresses' }
+        Write-Host ("DMA        : {0}, {1} slow stop(s)" -f $dma, $p.OpenSofDmaStopTimeouts)
+    }
     if ($null -ne $p.OpenSofJackDevice) {
         $jack = switch ([int]$p.OpenSofJackType) { 0 { 'nothing plugged in' } 3 { 'headset plugged in' } default { "type $($p.OpenSofJackType)" } }
         $dev = if ($p.OpenSofJackDevice -eq 1) { 'DA7219 found' } else { 'DA7219 HID not found' }

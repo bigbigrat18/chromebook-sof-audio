@@ -22,7 +22,7 @@
 #include "opensof_stream.h"
 #include "opensof_jack.h"
 
-#define OSOF_VERSION "1.1.0"
+#define OSOF_VERSION "1.1.1"
 #define OSOF_POOL_TAG 'FOSO'
 #define OSOF_FW_DIR L"\\SystemRoot\\System32\\drivers\\opensof\\"
 #define OSOF_LOG_SIZE 32768
@@ -31,6 +31,16 @@
 #define OSOF_HEADSET_PCM 1
 #define OSOF_DMIC_PCM 99
 #define OSOF_NOT_RUN 1
+
+// Memory the HDA controller reads or writes. With a DMA adapter it is a
+// common buffer and La is the device (logical) address, which is what the
+// IOMMU expects; without one it is contiguous memory and La is physical.
+typedef struct _OSOF_DMA_BUF {
+    PVOID Va;
+    PHYSICAL_ADDRESS La;
+    ULONG Alloc;   // page rounded
+    BOOLEAN Common;
+} OSOF_DMA_BUF;
 
 typedef struct _OSOF_CONTEXT {
     PDEVICE_OBJECT Pdo;
@@ -43,10 +53,17 @@ typedef struct _OSOF_CONTEXT {
     BOOLEAN PoweredD0;
     BOOLEAN GprocEnabled;
 
+    // DMA adapter of the HDA PCI function (from the bus' PCI interface)
+    PDMA_ADAPTER Dma;
+    LONG DmaBuffers;          // common buffers still allocated
+    BOOLEAN DmaPutPending;    // put the adapter when the last one goes
+    KMUTEX DmaLock;
+    ULONG DmaStopTimeouts;    // host DMA that did not stop in time
+
     // code loader
     HANDLE ClStream;
-    PVOID ClBuffer;
-    ULONG ClSize;
+    OSOF_DMA_BUF ClBuf;
+    UINT8 ClTag;
 
     struct sof_dsp Dsp;
     LONG IpcPing;  // result of the post-boot IPC round trip (1 = not run)
@@ -195,6 +212,8 @@ static void WriteDiagnostics(POSOF_CONTEXT ctx, NTSTATUS bootStatus)
     RegSetDword(key, L"OpenSofJackEvents", ctx->JackEvents);
     RegSetDword(key, L"OpenSofCaptureStarts", ctx->CaptureStarts);
     RegSetDword(key, L"OpenSofCapturePeak", ctx->LastCapturePeak);
+    RegSetDword(key, L"OpenSofDmaAdapter", ctx->Dma ? 1 : 0);
+    RegSetDword(key, L"OpenSofDmaStopTimeouts", ctx->DmaStopTimeouts);
     RegSetDword(key, L"OpenSofStreamStarts", ctx->StreamStarts);
     RegSetDword(key, L"OpenSofStreamLastError", (ULONG)ctx->StreamLastError);
     if (ctx->Tplg && ctx->TplgStatus == SOF_OK) {
@@ -321,23 +340,141 @@ static void HalLog(void *c, const char *line)
     LogLine((POSOF_CONTEXT)c, line);
 }
 
+// ---------------------------------------------------------------------------
+// DMA memory + host DMA stop
+// ---------------------------------------------------------------------------
+
+static void DmaGetAdapter(POSOF_CONTEXT ctx, BUS_INTERFACE_STANDARD *pci)
+{
+    KeWaitForSingleObject(&ctx->DmaLock, Executive, KernelMode, FALSE, NULL);
+    if (ctx->Dma) {
+        ctx->DmaPutPending = FALSE;  // restarted before the old buffers went
+    } else if (RegGetDword(ctx, L"OpenSofDmaApi", 1) == 0) {
+        Logf(ctx, "dma: adapter disabled by OpenSofDmaApi=0, using physical addresses");
+    } else if (!pci->GetDmaAdapter) {
+        Logf(ctx, "dma: bus gave no PCI interface, using physical addresses");
+    } else {
+        DEVICE_DESCRIPTION dd;
+        RtlZeroMemory(&dd, sizeof(dd));
+        dd.Version = DEVICE_DESCRIPTION_VERSION2;
+        dd.Master = TRUE;
+        dd.ScatterGather = TRUE;
+        dd.Dma32BitAddresses = TRUE;  // keep buffers below 4 GB like the bus does
+        dd.InterfaceType = PCIBus;
+        dd.MaximumLength = 0x400000;
+        ULONG regs = 0;
+        ctx->Dma = pci->GetDmaAdapter(pci->Context, &dd, &regs);
+        Logf(ctx, "dma: adapter %p (%u map registers)", ctx->Dma, regs);
+    }
+    KeReleaseMutex(&ctx->DmaLock, FALSE);
+}
+
+static void DmaPutAdapter(POSOF_CONTEXT ctx)
+{
+    KeWaitForSingleObject(&ctx->DmaLock, Executive, KernelMode, FALSE, NULL);
+    if (ctx->Dma) {
+        if (ctx->DmaBuffers) {
+            ctx->DmaPutPending = TRUE;
+        } else {
+            ctx->Dma->DmaOperations->PutDmaAdapter(ctx->Dma);
+            ctx->Dma = NULL;
+        }
+    }
+    KeReleaseMutex(&ctx->DmaLock, FALSE);
+}
+
+static NTSTATUS DmaAlloc(POSOF_CONTEXT ctx, ULONG size, OSOF_DMA_BUF *b)
+{
+    RtlZeroMemory(b, sizeof(*b));
+    ULONG alloc = (ULONG)ROUND_TO_PAGES(size);
+    KeWaitForSingleObject(&ctx->DmaLock, Executive, KernelMode, FALSE, NULL);
+    if (ctx->Dma && !ctx->DmaPutPending) {
+        b->Va = ctx->Dma->DmaOperations->AllocateCommonBuffer(ctx->Dma, alloc, &b->La, TRUE);
+        if (b->Va) {
+            b->Common = TRUE;
+            ctx->DmaBuffers++;
+        } else {
+            Logf(ctx, "dma: common buffer of %u bytes failed, using contiguous memory", alloc);
+        }
+    }
+    KeReleaseMutex(&ctx->DmaLock, FALSE);
+    if (!b->Va) {
+        PHYSICAL_ADDRESS low, high, boundary;
+        low.QuadPart = 0;
+        high.QuadPart = 0xFFFFFFFF;
+        boundary.QuadPart = 0;
+        b->Va = MmAllocateContiguousMemorySpecifyCache(alloc, low, high, boundary, MmCached);
+        if (!b->Va)
+            return STATUS_INSUFFICIENT_RESOURCES;
+        b->La = MmGetPhysicalAddress(b->Va);
+    }
+    RtlZeroMemory(b->Va, alloc);
+    b->Alloc = alloc;
+    return STATUS_SUCCESS;
+}
+
+static void DmaFree(POSOF_CONTEXT ctx, OSOF_DMA_BUF *b)
+{
+    if (!b->Va)
+        return;
+    if (b->Common) {
+        KeWaitForSingleObject(&ctx->DmaLock, Executive, KernelMode, FALSE, NULL);
+        ctx->Dma->DmaOperations->FreeCommonBuffer(ctx->Dma, b->Alloc, b->La, b->Va, TRUE);
+        if (--ctx->DmaBuffers == 0 && ctx->DmaPutPending) {
+            ctx->Dma->DmaOperations->PutDmaAdapter(ctx->Dma);
+            ctx->Dma = NULL;
+            ctx->DmaPutPending = FALSE;
+        }
+        KeReleaseMutex(&ctx->DmaLock, FALSE);
+    } else {
+        MmFreeContiguousMemory(b->Va);
+    }
+    RtlZeroMemory(b, sizeof(*b));
+}
+
+// Clearing RUN only asks the stream to stop; the controller can still be
+// moving its last burst. Wait for RUN to read back 0 before the memory it
+// points at is reused (HDA spec 3.3.35; Linux polls the same bit).
+// The bus hides its stream index, so find the stream by tag in the
+// input (capture) or output (render) stream range.
+static void HdaWaitStopped(POSOF_CONTEXT ctx, BOOLEAN capture, UINT8 tag)
+{
+    PUCHAR hda = ctx->HdaBar.Base.baseptr;
+    if (!hda || !tag)
+        return;
+    USHORT gcap = READ_REGISTER_USHORT((PUSHORT)hda);
+    ULONG iss = (gcap >> 8) & 0xF, oss = (gcap >> 12) & 0xF;
+    ULONG first = capture ? 0 : iss, count = capture ? iss : oss;
+    for (ULONG i = first; i < first + count; i++) {
+        ULONG off = 0x80 + i * 0x20;
+        if (ctx->HdaBar.Len && off + 0x20 > ctx->HdaBar.Len)
+            break;
+        PUCHAR sd = hda + off;
+        ULONG ctl = READ_REGISTER_ULONG((PULONG)sd);
+        if (((ctl >> 20) & 0xF) != tag || !(ctl & 2))
+            continue;
+        ULONG t = 0;
+        while ((READ_REGISTER_UCHAR(sd) & 2) && t < 2000) {
+            KeStallExecutionProcessor(5);
+            t++;
+        }
+        if (READ_REGISTER_UCHAR(sd) & 2) {
+            ctx->DmaStopTimeouts++;
+            Logf(ctx, "dma: stream %u (tag %u) still running after 10 ms", i, tag);
+        }
+    }
+}
+
 static void HalClCleanup(void *c);
 
 static int HalClPrepare(void *c, const void *fw, uint32_t size, uint32_t *streamTag)
 {
     POSOF_CONTEXT ctx = (POSOF_CONTEXT)c;
-    PHYSICAL_ADDRESS low, high, boundary;
-    low.QuadPart = 0;
-    high.QuadPart = 0xFFFFFFFF;  // stay below 4 GB, like the bus does for BDLs
-    boundary.QuadPart = 0;
-
-    ctx->ClBuffer = MmAllocateContiguousMemorySpecifyCache(size, low, high, boundary, MmCached);
-    if (!ctx->ClBuffer) {
+    if (!NT_SUCCESS(DmaAlloc(ctx, size, &ctx->ClBuf))) {
         Logf(ctx, "cl: cannot allocate %u bytes of DMA memory", size);
         return SOF_ERR_NOMEM;
     }
-    ctx->ClSize = size;
-    RtlCopyMemory(ctx->ClBuffer, fw, size);
+    RtlCopyMemory(ctx->ClBuf.Va, fw, size);
 
     HDAUDIO_STREAM_FORMAT fmt;
     RtlZeroMemory(&fmt, sizeof(fmt));
@@ -351,6 +488,7 @@ static int HalClPrepare(void *c, const void *fw, uint32_t size, uint32_t *stream
     if (!NT_SUCCESS(status)) {
         Logf(ctx, "cl: GetRenderStream failed %08x", status);
         ctx->ClStream = NULL;
+        ctx->ClTag = 0;
         HalClCleanup(c);
         return SOF_ERR_IO;
     }
@@ -362,10 +500,11 @@ static int HalClPrepare(void *c, const void *fw, uint32_t size, uint32_t *stream
         HalClCleanup(c);
         return SOF_ERR_IO;
     }
+    ctx->ClTag = tag;
 
     // two BDL entries covering the buffer (HDA needs at least two);
     // the split point is kept 128-byte aligned
-    PHYSICAL_ADDRESS pa = MmGetPhysicalAddress(ctx->ClBuffer);
+    PHYSICAL_ADDRESS pa = ctx->ClBuf.La;
     ULONG first = (size / 2) & ~127u;
     if (first == 0)
         first = size;
@@ -385,8 +524,8 @@ static int HalClPrepare(void *c, const void *fw, uint32_t size, uint32_t *stream
     if (ctx->Bus.DSPEnableSPIB)
         ctx->Bus.DSPEnableSPIB(ctx->Bus.Context, ctx->ClStream, size);
 
-    Logf(ctx, "cl: buffer pa %08x%08x size %u split %u/%u tag %u", (ULONG)pa.HighPart, pa.LowPart,
-         size, first, second, tag);
+    Logf(ctx, "cl: buffer %s %08x%08x size %u split %u/%u tag %u", ctx->ClBuf.Common ? "la" : "pa",
+         (ULONG)pa.HighPart, pa.LowPart, size, first, second, tag);
     *streamTag = tag;
     return SOF_OK;
 }
@@ -397,6 +536,8 @@ static int HalClTrigger(void *c, int start)
     if (!ctx->ClStream)
         return SOF_ERR_IO;
     ctx->Bus.TriggerDSP(ctx->Bus.Context, ctx->ClStream, start ? TRUE : FALSE);
+    if (!start)
+        HdaWaitStopped(ctx, FALSE, ctx->ClTag);
     return SOF_OK;
 }
 
@@ -404,6 +545,8 @@ static void HalClCleanup(void *c)
 {
     POSOF_CONTEXT ctx = (POSOF_CONTEXT)c;
     if (ctx->ClStream) {
+        ctx->Bus.TriggerDSP(ctx->Bus.Context, ctx->ClStream, FALSE);
+        HdaWaitStopped(ctx, FALSE, ctx->ClTag);
         if (ctx->Bus.DSPDisableSPIB)
             ctx->Bus.DSPDisableSPIB(ctx->Bus.Context, ctx->ClStream);
         ctx->Bus.CleanupDSP(ctx->Bus.Context, ctx->ClStream);
@@ -411,12 +554,9 @@ static void HalClCleanup(void *c)
         if (!NT_SUCCESS(status))
             Logf(ctx, "cl: FreeStream failed %08x", status);
         ctx->ClStream = NULL;
+        ctx->ClTag = 0;
     }
-    if (ctx->ClBuffer) {
-        MmFreeContiguousMemory(ctx->ClBuffer);
-        ctx->ClBuffer = NULL;
-        ctx->ClSize = 0;
-    }
+    DmaFree(ctx, &ctx->ClBuf);
 }
 
 // ---------------------------------------------------------------------------
@@ -655,7 +795,8 @@ struct _OSOF_STREAM {
     struct sof_pipe *Pipe;  // pipeline the stream is bound to
     HANDLE Hda;             // bus host DMA stream
     UINT8 Tag;
-    PHYSICAL_ADDRESS Pa;
+    OSOF_DMA_BUF Buf;       // audio buffer (PortCls maps it through Mdl)
+    PMDL Mdl;
     ULONG Size;
     BOOLEAN HaveBuffer;     // BDL programmed + PCM_PARAMS accepted
     BOOLEAN DmaRunning;
@@ -720,7 +861,7 @@ static int StreamProgram(POSOF_STREAM s)
     ULONG half = s->Size / 2;
     for (ULONG b = 0; b < 2; b++) {
         PHYSICAL_ADDRESS e;
-        e.QuadPart = s->Pa.QuadPart + (LONGLONG)b * half;
+        e.QuadPart = s->Buf.La.QuadPart + (LONGLONG)b * half;
         bdl[b].lowAddr = e.LowPart;
         bdl[b].highAddr = (UINT32)e.HighPart;
         bdl[b].len = half;
@@ -783,6 +924,7 @@ static void StreamHalt(POSOF_STREAM s)
     }
     if (s->DmaRunning) {
         ctx->Bus.TriggerDSP(ctx->Bus.Context, s->Hda, FALSE);
+        HdaWaitStopped(ctx, s->Capture, s->Tag);
         s->DmaRunning = FALSE;
     }
     if (s->AmpOn) {
@@ -878,30 +1020,62 @@ NTSTATUS OsofStreamOpen(PVOID adapter, BOOLEAN capture, POSOF_STREAM *out)
     return STATUS_SUCCESS;
 }
 
-NTSTATUS OsofStreamSetBuffer(POSOF_STREAM s, PHYSICAL_ADDRESS pa, ULONG size)
+// Drop the buffer: stop DMA, PCM_FREE, then free the memory. Lock held.
+static void StreamDropBuffer(POSOF_STREAM s)
 {
-    POSOF_CONTEXT ctx = s->Ctx;
-    LockIpc(ctx);
-    int ret = SOF_ERR_NODEV;
-    if (!s->Dead) {
-        StreamUnprogram(s);
-        s->Pa = pa;
-        s->Size = size;
-        ret = StreamProgram(s);
-    }
-    StreamNote(s, ret);
-    UnlockIpc(ctx);
-    return ret == SOF_OK ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY;
-}
-
-void OsofStreamClearBuffer(POSOF_STREAM s)
-{
-    POSOF_CONTEXT ctx = s->Ctx;
-    LockIpc(ctx);
     if (!s->Dead) {
         StreamHalt(s);
         StreamUnprogram(s);
     }
+    if (s->Mdl) {
+        IoFreeMdl(s->Mdl);
+        s->Mdl = NULL;
+    }
+    DmaFree(s->Ctx, &s->Buf);
+    s->Size = 0;
+}
+
+NTSTATUS OsofStreamAllocBuffer(POSOF_STREAM s, ULONG size, PMDL *mdl)
+{
+    POSOF_CONTEXT ctx = s->Ctx;
+    *mdl = NULL;
+    LockIpc(ctx);
+    StreamDropBuffer(s);
+    if (s->Dead) {
+        UnlockIpc(ctx);
+        return STATUS_DEVICE_NOT_READY;
+    }
+    NTSTATUS status = DmaAlloc(ctx, size, &s->Buf);
+    if (NT_SUCCESS(status)) {
+        s->Mdl = IoAllocateMdl(s->Buf.Va, s->Buf.Alloc, FALSE, FALSE, NULL);
+        if (s->Mdl)
+            MmBuildMdlForNonPagedPool(s->Mdl);
+        else
+            status = STATUS_INSUFFICIENT_RESOURCES;
+    }
+    int ret = SOF_ERR_NOMEM;
+    if (NT_SUCCESS(status)) {
+        s->Size = size;
+        ret = StreamProgram(s);
+        if (ret != SOF_OK)
+            status = STATUS_DEVICE_NOT_READY;
+    }
+    Logf(ctx, "stream: %s buffer %u bytes at %s %08x%08x -> %d", s->Capture ? "capture" : "render", size,
+         s->Buf.Common ? "la" : "pa", (ULONG)s->Buf.La.HighPart, s->Buf.La.LowPart, ret);
+    StreamNote(s, ret);
+    if (NT_SUCCESS(status))
+        *mdl = s->Mdl;
+    else
+        StreamDropBuffer(s);
+    UnlockIpc(ctx);
+    return status;
+}
+
+void OsofStreamFreeBuffer(POSOF_STREAM s)
+{
+    POSOF_CONTEXT ctx = s->Ctx;
+    LockIpc(ctx);
+    StreamDropBuffer(s);
     UnlockIpc(ctx);
 }
 
@@ -925,6 +1099,7 @@ NTSTATUS OsofStreamSetState(POSOF_STREAM s, KSSTATE state)
             // firmware first, then the host DMA
             ret = StreamIpc(ctx, SOF_IPC_STREAM_TRIG_PAUSE, s->Pipe->host_comp_id);
             ctx->Bus.TriggerDSP(ctx->Bus.Context, s->Hda, FALSE);
+            HdaWaitStopped(ctx, s->Capture, s->Tag);
             s->DmaRunning = FALSE;
         }
         break;
@@ -986,6 +1161,7 @@ void OsofStreamClose(POSOF_STREAM s)
     POSOF_CONTEXT ctx = s->Ctx;
     LockIpc(ctx);
     StreamRelease(s);
+    StreamDropBuffer(s);
     if (ctx->ActiveRender == s)
         ctx->ActiveRender = NULL;
     if (ctx->ActiveCapture == s)
@@ -1057,6 +1233,7 @@ static NTSTATUS BootDsp(POSOF_CONTEXT ctx)
         return NT_SUCCESS(status) ? STATUS_DEVICE_CONFIGURATION_ERROR : status;
     }
     ctx->Ppcap = (PUCHAR)ppcap;
+    DmaGetAdapter(ctx, &pciCfg);
     Logf(ctx, "HDA BAR len %x, ADSP BAR len %x", ctx->HdaBar.Len, ctx->AdspBar.Len);
     if (ctx->AdspBar.Len == 0) {
         // GLK's ADSP BAR is 1 MB; the bus may not record the length
@@ -1158,6 +1335,7 @@ static void StopDsp(POSOF_CONTEXT ctx)
         ctx->Bus.SetDSPPowerState(ctx->Bus.Context, PowerDeviceD3);
         ctx->PoweredD0 = FALSE;
     }
+    DmaPutAdapter(ctx);
     if (ctx->Bus.InterfaceDereference)
         ctx->Bus.InterfaceDereference(ctx->Bus.Context);
     ctx->HaveBus = FALSE;
@@ -1243,6 +1421,7 @@ static NTSTATUS AddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT PhysicalDe
     RtlZeroMemory(ctx, sizeof(*ctx));
     ctx->Pdo = PhysicalDeviceObject;
     KeInitializeMutex(&ctx->IpcLock, 0);
+    KeInitializeMutex(&ctx->DmaLock, 0);
     KeInitializeSpinLock(&ctx->LogLock);
     return STATUS_SUCCESS;
 }
