@@ -21,6 +21,11 @@
 #define DA7219_CODE_JACK_TYPE 0x01
 #define JACK_REPORT_MAX 64
 
+// exported by ntoskrnl, declared in ntifs.h (which this file doesn't use)
+extern "C" NTSYSAPI NTSTATUS NTAPI ZwCreateEvent(PHANDLE EventHandle, ACCESS_MASK DesiredAccess,
+                                                 POBJECT_ATTRIBUTES ObjectAttributes, EVENT_TYPE EventType,
+                                                 BOOLEAN InitialState);
+
 struct _OSOF_JACK {
     OSOF_JACK_CHANGED Changed;
     OSOF_JACK_LOG Log;
@@ -31,6 +36,7 @@ struct _OSOF_JACK {
     PKTHREAD Thread;
     volatile LONG Connected;
     PUCHAR Report;  // nonpaged read buffer
+    IO_STATUS_BLOCK Iosb;  // outlives any I/O this thread issues
 };
 
 static void JackLogf(POSOF_JACK j, const char *fmt, ...)
@@ -44,33 +50,27 @@ static void JackLogf(POSOF_JACK j, const char *fmt, ...)
         j->Log(j->Ctx, line);
 }
 
-// IOCTL on a handle opened for overlapped I/O: wait for it here.
-static NTSTATUS SyncIoctl(HANDLE h, HANDLE evt, PKEVENT evtObj, ULONG code, PVOID out, ULONG outLen)
+// IOCTL on a handle opened for overlapped I/O: wait for it here. HID
+// class answers the collection IOCTLs itself, without the device.
+static NTSTATUS SyncIoctl(POSOF_JACK j, HANDLE h, HANDLE evt, PKEVENT evtObj, ULONG code, PVOID out,
+                          ULONG outLen)
 {
-    IO_STATUS_BLOCK iosb;
     KeClearEvent(evtObj);
-    NTSTATUS status = ZwDeviceIoControlFile(h, evt, NULL, NULL, &iosb, code, NULL, 0, out, outLen);
+    NTSTATUS status = ZwDeviceIoControlFile(h, evt, NULL, NULL, &j->Iosb, code, NULL, 0, out, outLen);
     if (status == STATUS_PENDING) {
-        LARGE_INTEGER timeout;
-        timeout.QuadPart = -10LL * 1000 * 1000 * 2;  // 2 s
-        if (KeWaitForSingleObject(evtObj, Executive, KernelMode, FALSE, &timeout) == STATUS_TIMEOUT) {
-            IO_STATUS_BLOCK cancel;
-            ZwCancelIoFile(h, &cancel);
-            KeWaitForSingleObject(evtObj, Executive, KernelMode, FALSE, NULL);
-            return STATUS_IO_TIMEOUT;
-        }
-        status = iosb.Status;
+        KeWaitForSingleObject(evtObj, Executive, KernelMode, FALSE, NULL);
+        status = j->Iosb.Status;
     }
     return status;
 }
 
 // Is this open HID collection the DA7219 vendor collection? Returns its
 // input report length, or 0.
-static ULONG ProbeCollection(HANDLE h, HANDLE evt, PKEVENT evtObj)
+static ULONG ProbeCollection(POSOF_JACK j, HANDLE h, HANDLE evt, PKEVENT evtObj)
 {
     HID_COLLECTION_INFORMATION info;
     RtlZeroMemory(&info, sizeof(info));
-    NTSTATUS status = SyncIoctl(h, evt, evtObj, IOCTL_HID_GET_COLLECTION_INFORMATION, &info, sizeof(info));
+    NTSTATUS status = SyncIoctl(j, h, evt, evtObj, IOCTL_HID_GET_COLLECTION_INFORMATION, &info, sizeof(info));
     if (!NT_SUCCESS(status) || info.VendorID != DA7219_HID_VID || info.ProductID != DA7219_HID_PID)
         return 0;
     if (info.DescriptorSize == 0 || info.DescriptorSize > 64 * 1024)
@@ -80,7 +80,7 @@ static ULONG ProbeCollection(HANDLE h, HANDLE evt, PKEVENT evtObj)
     if (!ppd)
         return 0;
     ULONG len = 0;
-    status = SyncIoctl(h, evt, evtObj, IOCTL_HID_GET_COLLECTION_DESCRIPTOR, ppd, info.DescriptorSize);
+    status = SyncIoctl(j, h, evt, evtObj, IOCTL_HID_GET_COLLECTION_DESCRIPTOR, ppd, info.DescriptorSize);
     if (NT_SUCCESS(status)) {
         HIDP_CAPS caps;
         RtlZeroMemory(&caps, sizeof(caps));
@@ -113,7 +113,7 @@ static HANDLE FindDa7219(POSOF_JACK j, HANDLE evt, PKEVENT evtObj, ULONG *report
                               FILE_OPEN, FILE_NON_DIRECTORY_FILE, NULL, 0);
         if (!NT_SUCCESS(status))
             continue;  // e.g. keyboards, which the system opens exclusively
-        ULONG len = ProbeCollection(h, evt, evtObj);
+        ULONG len = ProbeCollection(j, h, evt, evtObj);
         if (len) {
             found = h;
             *reportLen = len < JACK_REPORT_MAX ? len : JACK_REPORT_MAX;
@@ -126,26 +126,22 @@ static HANDLE FindDa7219(POSOF_JACK j, HANDLE evt, PKEVENT evtObj, ULONG *report
     return found;
 }
 
-// Read reports until stopped (TRUE) or the device goes away (FALSE).
+// Read reports until stopped (TRUE, a read may still be pending) or the
+// device goes away (FALSE).
 static BOOLEAN ReadLoop(POSOF_JACK j, HANDLE h, HANDLE evt, PKEVENT evtObj, ULONG reportLen)
 {
     PVOID waits[2] = {&j->Stop, evtObj};
     for (;;) {
-        IO_STATUS_BLOCK iosb;
         LARGE_INTEGER offset;
         offset.QuadPart = 0;
         KeClearEvent(evtObj);
         RtlZeroMemory(j->Report, JACK_REPORT_MAX);
-        NTSTATUS status = ZwReadFile(h, evt, NULL, NULL, &iosb, j->Report, reportLen, &offset, NULL);
+        NTSTATUS status = ZwReadFile(h, evt, NULL, NULL, &j->Iosb, j->Report, reportLen, &offset, NULL);
         if (status == STATUS_PENDING) {
             NTSTATUS w = KeWaitForMultipleObjects(2, waits, WaitAny, Executive, KernelMode, FALSE, NULL, NULL);
-            if (w == STATUS_WAIT_0) {
-                IO_STATUS_BLOCK cancel;
-                ZwCancelIoFile(h, &cancel);
-                KeWaitForSingleObject(evtObj, Executive, KernelMode, FALSE, NULL);
+            if (w == STATUS_WAIT_0)
                 return TRUE;
-            }
-            status = iosb.Status;
+            status = j->Iosb.Status;
         }
         if (!NT_SUCCESS(status)) {
             JackLogf(j, "jack: HID read failed %08x", status);
@@ -191,9 +187,16 @@ static void JackThread(PVOID p)
         InterlockedExchange(&j->Connected, 1);
         BOOLEAN stopped = ReadLoop(j, h, evt, evtObj, reportLen);
         InterlockedExchange(&j->Connected, 0);
+        // closing the handle makes HID class complete the pending read;
+        // whatever is left is cancelled when this thread exits, which
+        // happens before OsofJackStop frees j
         ZwClose(h);
-        if (stopped)
+        if (stopped) {
+            LARGE_INTEGER t;
+            t.QuadPart = -10LL * 1000 * 1000;  // 1 s
+            KeWaitForSingleObject(evtObj, Executive, KernelMode, FALSE, &t);
             break;
+        }
         j->Changed(j->Ctx, 0);  // codec went away: treat as unplugged
         // avoid spinning if the device fails reads but stays present
         LARGE_INTEGER t;
